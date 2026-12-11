@@ -1,0 +1,2 @@
+# Shell scripts run in Linux (Docker, WSL): keep LF even with core.autocrlf=true
+*.sh text eol=lf

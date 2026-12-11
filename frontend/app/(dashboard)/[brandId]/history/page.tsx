@@ -1,16 +1,12 @@
 'use client'
 
 import { useCallback, useMemo } from 'react'
-import { useRouter, useSearchParams } from 'next/navigation'
+import { useParams, useRouter, useSearchParams } from 'next/navigation'
 import { useGenerationHistory } from '@/hooks/use-generation-history'
 import { useDeleteGeneration } from '@/hooks/use-delete-generation'
 import { useBrand } from '@/hooks/use-brand'
 import { HistoryList } from '@/components/history/history-list'
 import { HistoryFilters } from '@/components/history/history-filters'
-
-interface HistoryPageProps {
-  params: { brandId: string }
-}
 
 function buildHistorySearch(provider?: string, status?: string, preset?: string, cursor?: string | null) {
   const params = new URLSearchParams()
@@ -21,8 +17,9 @@ function buildHistorySearch(provider?: string, status?: string, preset?: string,
   return params.toString()
 }
 
-export default function HistoryPage({ params }: HistoryPageProps) {
-  const { brandId } = params
+export default function HistoryPage() {
+  const routeParams = useParams<{ brandId: string }>()
+  const brandId = routeParams.brandId
   const router = useRouter()
   const searchParams = useSearchParams()
   const { brand } = useBrand(brandId)

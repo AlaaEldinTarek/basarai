@@ -110,10 +110,10 @@ def get_current_user(
             "SERVICE_UNAVAILABLE",
             "Authentication service unavailable",
         ) from None
-    except (PyJWKClientError, PyJWTError):
+    except (PyJWKClientError, PyJWTError) as exc:
         # Malformed token, or a kid the JWKS does not know — attacker-controlled
         # input, never a server error.
-        logger.warning("Invalid authentication token")
+        logger.warning("Invalid authentication token: signing key lookup failed (%s)", type(exc).__name__)
         raise _auth_error(
             status.HTTP_401_UNAUTHORIZED,
             "INVALID_TOKEN",
@@ -132,8 +132,8 @@ def get_current_user(
                 "require": ["exp", "nbf", "iat", "iss", "sub"],
             },
         )
-    except PyJWTError:
-        logger.warning("Invalid authentication token")
+    except PyJWTError as exc:
+        logger.warning("Invalid authentication token: decode failed (%s)", type(exc).__name__)
         raise _auth_error(
             status.HTTP_401_UNAUTHORIZED,
             "INVALID_TOKEN",
@@ -142,7 +142,7 @@ def get_current_user(
 
     azp = payload.get("azp")
     if not isinstance(azp, str) or not azp or azp not in _authorized_parties():
-        logger.warning("Invalid authentication token")
+        logger.warning("Invalid authentication token: azp %r is not in CLERK_AUTHORIZED_PARTIES", azp)
         raise _auth_error(
             status.HTTP_401_UNAUTHORIZED,
             "INVALID_TOKEN",
@@ -157,7 +157,10 @@ def get_current_user(
         or not isinstance(email, str)
         or not email.strip()
     ):
-        logger.warning("Invalid authentication token")
+        logger.warning(
+            "Invalid authentication token: missing sub/email claim (claims present: %s)",
+            sorted(payload.keys()),
+        )
         raise _auth_error(
             status.HTTP_401_UNAUTHORIZED,
             "INVALID_TOKEN",
