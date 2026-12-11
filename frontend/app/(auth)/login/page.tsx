@@ -5,7 +5,8 @@ import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { Check, Eye, EyeOff, ImagePlus, KeyRound, Palette } from 'lucide-react'
 import { isClerkAPIResponseError } from '@clerk/nextjs/errors'
-import { useSignIn } from '@clerk/nextjs'
+import { useAuth } from '@clerk/nextjs'
+import { useSignIn } from '@clerk/nextjs/legacy'
 import { AuthShell } from '@/components/auth/auth-shell'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -22,6 +23,10 @@ import {
 
 type LoginMethod = 'password' | 'link'
 
+function isSessionExists(err: unknown): boolean {
+  return isClerkAPIResponseError(err) && err.errors.some((e) => e.code === 'session_exists')
+}
+
 function clerkMessage(err: unknown): string {
   if (isClerkAPIResponseError(err) && err.errors[0]?.longMessage) {
     return err.errors[0].longMessage
@@ -32,6 +37,7 @@ function clerkMessage(err: unknown): string {
 export default function LoginPage() {
   const router = useRouter()
   const { isLoaded, signIn, setActive } = useSignIn()
+  const { isSignedIn } = useAuth()
   const [method, setMethod] = useState<LoginMethod>('password')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -39,6 +45,8 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [checkingInbox, setCheckingInbox] = useState(false)
+  const [awaitingCode, setAwaitingCode] = useState(false)
+  const [code, setCode] = useState('')
   const cancelFlowRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
@@ -46,6 +54,11 @@ export default function LoginPage() {
       cancelFlowRef.current?.()
     }
   }, [])
+
+  // Already signed in (e.g. reopened the site): go straight to the dashboard.
+  useEffect(() => {
+    if (isSignedIn) router.replace('/brands')
+  }, [isSignedIn, router])
 
   async function handlePassword(e: React.FormEvent) {
     e.preventDefault()
@@ -61,12 +74,55 @@ export default function LoginPage() {
       })
       if (result.status === 'complete' && result.createdSessionId) {
         await setActive({ session: result.createdSessionId })
-        router.push('/brands')
-        router.refresh()
+        window.location.assign('/brands')
         return
       }
-      setError('Unable to complete sign-in. Please try again.')
+      // New browsers may need a second step (Clerk "client trust"): an emailed code.
+      const status = result.status as string
+      if (status === 'needs_client_trust' || status === 'needs_second_factor') {
+        const factor = result.supportedSecondFactors?.find(
+          (f): f is Extract<typeof f, { strategy: 'email_code' }> => f.strategy === 'email_code',
+        )
+        if (factor) {
+          await signIn.prepareSecondFactor({
+            strategy: 'email_code',
+            emailAddressId: factor.emailAddressId,
+          })
+          setAwaitingCode(true)
+          return
+        }
+      }
+      setError(`Unable to complete sign-in (status: ${status}). Please try again.`)
     } catch (err) {
+      if (isSessionExists(err)) {
+        router.replace('/brands')
+        return
+      }
+      setError(clerkMessage(err))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function handleCode(e: React.FormEvent) {
+    e.preventDefault()
+    setError(null)
+    if (!isLoaded || !signIn || !setActive) return
+    setLoading(true)
+
+    try {
+      const result = await signIn.attemptSecondFactor({ strategy: 'email_code', code: code.trim() })
+      if (result.status === 'complete' && result.createdSessionId) {
+        await setActive({ session: result.createdSessionId })
+        window.location.assign('/brands')
+        return
+      }
+      setError(`Unable to complete sign-in (status: ${result.status}). Please try again.`)
+    } catch (err) {
+      if (isSessionExists(err)) {
+        router.replace('/brands')
+        return
+      }
       setError(clerkMessage(err))
     } finally {
       setLoading(false)
@@ -109,8 +165,7 @@ export default function LoginPage() {
         attempt.createdSessionId
       ) {
         await setActive({ session: attempt.createdSessionId })
-        router.push('/brands')
-        router.refresh()
+        window.location.assign('/brands')
         return
       }
 
@@ -124,6 +179,10 @@ export default function LoginPage() {
       setError('Unable to complete sign-in. Please try again.')
     } catch (err) {
       setCheckingInbox(false)
+      if (isSessionExists(err)) {
+        router.replace('/brands')
+        return
+      }
       setError(clerkMessage(err))
     } finally {
       setLoading(false)
@@ -144,7 +203,42 @@ export default function LoginPage() {
         { icon: KeyRound, label: 'Bring your own OpenAI or Gemini key' },
       ]}
     >
-      {checkingInbox ? (
+      {awaitingCode ? (
+        <Card className="shadow-sm">
+          <CardHeader>
+            <CardTitle className="text-[22px] font-semibold tracking-tight">Verify this browser</CardTitle>
+            <CardDescription>
+              We emailed a code to <strong className="text-foreground">{email}</strong>. Enter it to
+              finish logging in.
+            </CardDescription>
+          </CardHeader>
+          <form onSubmit={handleCode}>
+            <CardContent className="space-y-4">
+              {error && (
+                <div className="rounded-md bg-[color-mix(in_srgb,hsl(var(--destructive))_8%,white)] p-3 text-[13px] text-destructive">
+                  {error}
+                </div>
+              )}
+              <div className="space-y-2">
+                <Label htmlFor="code">Verification code</Label>
+                <Input
+                  id="code"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  required
+                />
+              </div>
+            </CardContent>
+            <CardFooter>
+              <Button type="submit" size="lg" className="w-full" disabled={loading || !code.trim()}>
+                {loading ? 'Verifying…' : 'Verify and log in'}
+              </Button>
+            </CardFooter>
+          </form>
+        </Card>
+      ) : checkingInbox ? (
         <Card className="shadow-sm">
           <CardHeader className="items-center text-center">
             <span className="mb-2 inline-flex h-[46px] w-[46px] items-center justify-center rounded-full bg-[color-mix(in_srgb,hsl(var(--success))_14%,white)] text-success">

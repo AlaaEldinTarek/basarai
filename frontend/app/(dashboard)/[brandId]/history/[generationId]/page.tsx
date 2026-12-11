@@ -2,18 +2,14 @@
 
 import { useCallback } from 'react'
 import Link from 'next/link'
-import { useRouter, useSearchParams } from 'next/navigation'
+import { useParams, useRouter, useSearchParams } from 'next/navigation'
 import { useGenerationDetail } from '@/hooks/use-generation-detail'
 import { useDeleteGeneration } from '@/hooks/use-delete-generation'
 import { HistoryDetail } from '@/components/history/history-detail'
 import { Loader2 } from 'lucide-react'
 
-interface GenerationDetailPageProps {
-  params: { brandId: string; generationId: string }
-}
-
-export default function GenerationDetailPage({ params }: GenerationDetailPageProps) {
-  const { brandId, generationId } = params
+export default function GenerationDetailPage() {
+  const { brandId, generationId } = useParams<{ brandId: string; generationId: string }>()
   const router = useRouter()
   const searchParams = useSearchParams()
   const backSearch = searchParams.toString() || undefined
