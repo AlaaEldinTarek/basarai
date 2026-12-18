@@ -192,7 +192,7 @@ These are invariants the implementation must guarantee regardless of the happy p
 5. **No partial files**: If `status='failed'`, no PNG is present at `brands/{brand_id}/generations/{id}.png` in Storage.
 6. **Key secrecy**: The provider API key appears in no response body, no log line, no DB column, and no frontend state at any time (Constitution §II, FR-030).
 7. **One attempt**: Exactly one provider HTTP call per request. Zero retries (FR-032).
-8. **Download filename correctness**: `download_filename` on a success response matches the regex `^[a-z0-9-]{1,40}-[a-z_]+-\d{8}-\d{6}\.png$` and conforms to FR-034's example `my-brand-instagram_post-20260411-143052.png` for the example inputs.
+8. **Download filename correctness**: `download_filename` on a success response matches the regex `^[a-z0-9؀-ۿݐ-ݿࢠ-ࣿ-]{1,40}-[a-z_]+-\d{8}-\d{6}\.png$` (Arabic letters are kept) and conforms to FR-034's example `my-brand-instagram_post-20260411-143052.png` for the example inputs.
 
 ---
 
