@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from datetime import datetime, timezone
 
 PLATFORM_PRESETS: dict[str, tuple[int, int, str]] = {
@@ -38,11 +39,31 @@ MODEL_FOR_PROVIDER: dict[str, str] = {
     "gemini": "gemini-3-pro-image-preview",
 }
 
-_BRAND_NAME_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+_HYPHEN_RUNS = re.compile(r"-+")
+
+# Arabic, Arabic Supplement, Arabic Extended-A. Presentation forms (FB50–FDFF,
+# FE70–FEFF) are folded into these blocks by NFKC before filtering.
+_ARABIC_RANGES = ((0x0600, 0x06FF), (0x0750, 0x077F), (0x08A0, 0x08FF))
+_TATWEEL = "ـ"  # decorative elongation, not a letter worth keeping
+
+
+def _is_arabic_word_char(ch: str) -> bool:
+    cp = ord(ch)
+    if not any(lo <= cp <= hi for lo, hi in _ARABIC_RANGES):
+        return False
+    # Letters, Arabic-Indic digits and diacritics (harakat); excludes Arabic
+    # punctuation such as ، ؛ ؟ ٪.
+    return ch.isalnum() or unicodedata.category(ch).startswith("M")
+
+
+def _keep_char(ch: str) -> bool:
+    return ("a" <= ch <= "z") or ("0" <= ch <= "9") or _is_arabic_word_char(ch)
 
 
 def sanitize_brand_name(raw: str) -> str:
-    cleaned = _BRAND_NAME_NON_ALNUM.sub("-", raw.lower()).strip("-")
+    normalized = unicodedata.normalize("NFKC", raw).lower().replace(_TATWEEL, "")
+    replaced = "".join(ch if _keep_char(ch) else "-" for ch in normalized)
+    cleaned = _HYPHEN_RUNS.sub("-", replaced).strip("-")
     if not cleaned:
         return "brand"
     truncated = cleaned[:40].rstrip("-")
