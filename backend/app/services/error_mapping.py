@@ -1,8 +1,12 @@
 import httpx
+from google.genai import errors as genai_errors
 
 ERROR_USER_MESSAGES: dict[str, str] = {
     "INVALID_KEY":           "Your provider key was rejected. Please check your keys.",
-    "RATE_LIMITED":          "The provider is currently rate-limiting your account. Please try again in a moment.",
+    "RATE_LIMITED":          (
+        "The provider is rate-limiting your account or its quota is used up. "
+        "Try again in a moment, or check your provider plan and billing."
+    ),
     "CONTENT_POLICY":        "The provider refused this prompt due to its content policy. Please try a different description.",
     "TIMEOUT":               "The request took too long to complete. Please try again.",
     "NETWORK":               "Could not reach the provider. Please check your connection and try again.",
@@ -12,7 +16,49 @@ ERROR_USER_MESSAGES: dict[str, str] = {
 }
 
 
+_POLICY_WORDS = ("policy", "safety", "blocked")
+_KEY_WORDS = ("api key", "api_key", "permission", "credential")
+
+
+def _result(code: str) -> tuple[str, str]:
+    return (code, ERROR_USER_MESSAGES[code])
+
+
+def _classify_gemini_error(exc: genai_errors.APIError) -> tuple[str, str]:
+    """Map a google-genai APIError (raised by the Gemini SDK, not httpx)."""
+    status = exc.code or 0
+    text = f"{exc.status or ''} {exc.message or ''}".lower()
+
+    if status == 401 or "api key not valid" in text or "api_key_invalid" in text:
+        return _result("INVALID_KEY")
+    if status == 403:
+        if any(word in text for word in _KEY_WORDS) or "permission_denied" in text:
+            return _result("INVALID_KEY")
+        return _result("PROVIDER_CLIENT_ERROR")
+    if status == 429 or "resource_exhausted" in text:
+        return _result("RATE_LIMITED")
+    if status == 408 or "deadline_exceeded" in text:
+        return _result("TIMEOUT")
+    if 400 <= status < 500:
+        if any(word in text for word in _POLICY_WORDS):
+            return _result("CONTENT_POLICY")
+        return _result("PROVIDER_CLIENT_ERROR")
+    return _result("PROVIDER_SERVER_ERROR")
+
+
+def describe_provider_error(exc: Exception) -> str:
+    """Short, key-free description of a provider error for server logs."""
+    if isinstance(exc, genai_errors.APIError):
+        return f"gemini {exc.code} {exc.status}: {exc.message}"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"http {exc.response.status_code}: {exc.response.text[:500]}"
+    return f"{type(exc).__name__}: {exc}"
+
+
 def classify_provider_error(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, genai_errors.APIError):
+        return _classify_gemini_error(exc)
+
     if isinstance(exc, httpx.TimeoutException):
         return ("TIMEOUT", ERROR_USER_MESSAGES["TIMEOUT"])
 
