@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { ArrowLeft, Check, ImagePlus, KeyRound, Palette } from 'lucide-react'
@@ -34,49 +34,50 @@ export default function SignUpPage() {
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState(false)
   const [loading, setLoading] = useState(false)
-  const cancelFlowRef = useRef<(() => void) | null>(null)
+  const [code, setCode] = useState('')
 
-  useEffect(() => {
-    return () => {
-      cancelFlowRef.current?.()
-    }
-  }, [])
-
+  // Confirm the email with a one-time code rather than a link: a code can be
+  // typed into any browser, so opening the email elsewhere doesn't break it.
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     setError(null)
     if (!isLoaded || !signUp || !setActive) return
     setLoading(true)
-    cancelFlowRef.current?.()
 
     try {
       await signUp.create({
         emailAddress: email,
         password,
       })
-
-      const { startEmailLinkFlow, cancelEmailLinkFlow } = signUp.createEmailLinkFlow()
-      cancelFlowRef.current = cancelEmailLinkFlow
-
+      await signUp.prepareEmailAddressVerification({ strategy: 'email_code' })
+      setCode('')
       setSuccess(true)
-      setLoading(false)
-
-      const attempt = await startEmailLinkFlow({
-        redirectUrl: `${window.location.origin}/auth/verify`,
-      })
-
-      if (
-        attempt.verifications.emailAddress.status === 'verified' &&
-        attempt.status === 'complete' &&
-        attempt.createdSessionId
-      ) {
-        await setActive({ session: attempt.createdSessionId })
-        router.push('/brands')
-        router.refresh()
-      }
     } catch (err) {
       setSuccess(false)
       setError(clerkMessage(err))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function handleCode(e: React.FormEvent) {
+    e.preventDefault()
+    setError(null)
+    if (!isLoaded || !signUp || !setActive) return
+    setLoading(true)
+
+    try {
+      const attempt = await signUp.attemptEmailAddressVerification({ code: code.trim() })
+      if (attempt.status === 'complete' && attempt.createdSessionId) {
+        await setActive({ session: attempt.createdSessionId })
+        router.push('/brands')
+        router.refresh()
+        return
+      }
+      setError(`Unable to finish sign-up (status: ${attempt.status}). Please try again.`)
+    } catch (err) {
+      setError(clerkMessage(err))
+    } finally {
       setLoading(false)
     }
   }
@@ -109,18 +110,41 @@ export default function SignUpPage() {
             </span>
             <CardTitle className="text-[22px] font-semibold tracking-tight">Check your email</CardTitle>
             <CardDescription>
-              We sent a confirmation link to <strong className="text-foreground">{email}</strong>. Open
-              it in this browser to activate your account.
+              We sent a confirmation code to <strong className="text-foreground">{email}</strong>.
+              Enter it to activate your account.
             </CardDescription>
           </CardHeader>
-          <CardFooter>
-            <Button asChild variant="secondary" size="lg" className="w-full">
-              <Link href="/login">
-                <ArrowLeft className="h-4 w-4" />
-                Back to login
-              </Link>
-            </Button>
-          </CardFooter>
+          <form onSubmit={handleCode}>
+            <CardContent className="space-y-4">
+              {error && (
+                <div className="rounded-md bg-[color-mix(in_srgb,hsl(var(--destructive))_8%,white)] p-3 text-[13px] text-destructive">
+                  {error}
+                </div>
+              )}
+              <div className="space-y-2">
+                <Label htmlFor="code">Verification code</Label>
+                <Input
+                  id="code"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  required
+                />
+              </div>
+            </CardContent>
+            <CardFooter className="flex flex-col gap-3">
+              <Button type="submit" size="lg" className="w-full" disabled={loading || !code.trim()}>
+                {loading ? 'Verifying…' : 'Verify and continue'}
+              </Button>
+              <Button asChild variant="secondary" size="lg" className="w-full">
+                <Link href="/login">
+                  <ArrowLeft className="h-4 w-4" />
+                  Back to login
+                </Link>
+              </Button>
+            </CardFooter>
+          </form>
         </Card>
       ) : (
         <Card className="shadow-sm">
