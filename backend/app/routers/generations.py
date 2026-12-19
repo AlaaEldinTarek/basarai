@@ -23,7 +23,7 @@ from app.models.generation import (
     LogoModeEnum,
     ProviderEnum,
 )
-from app.services.error_mapping import classify_provider_error
+from app.services.error_mapping import classify_provider_error, describe_provider_error
 from app.services.postprocess import resize_to_preset
 from app.services.presets import (
     MODEL_FOR_PROVIDER,
@@ -366,6 +366,12 @@ async def generate_image(
             raise
         except Exception as exc:
             code, user_msg = classify_provider_error(exc)
+            # The user only sees a generic message; keep the provider's real
+            # reason in the server log so failures can be diagnosed.
+            logger.warning(
+                "provider error mapped to %s generation_id=%s provider=%s: %s",
+                code, generation_id, body.provider.value, describe_provider_error(exc),
+            )
             raise ProviderError(code, user_msg) from exc
 
         image_bytes = resize_to_preset(result.image_bytes, preset_w, preset_h)
@@ -456,7 +462,7 @@ async def generate_image(
 
     except ProviderError as e:
         _mark_failed(generation_id, e.code, e.user_message)
-        logger.info(
+        logger.warning(
             "generate failed code=%s generation_id=%s brand_id=%s",
             e.code, generation_id, brand_id,
         )

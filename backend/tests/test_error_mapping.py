@@ -1,6 +1,12 @@
 import httpx
+import pytest
+from google.genai import errors as genai_errors
 
-from app.services.error_mapping import ERROR_USER_MESSAGES, classify_provider_error
+from app.services.error_mapping import (
+    ERROR_USER_MESSAGES,
+    classify_provider_error,
+    describe_provider_error,
+)
 
 
 def _status_error(code: int, body: str = "") -> httpx.HTTPStatusError:
@@ -58,6 +64,40 @@ def test_500_is_server_error():
 def test_unknown_exception_falls_back_to_server_error():
     code, _ = classify_provider_error(RuntimeError("who knows"))
     assert code == "PROVIDER_SERVER_ERROR"
+
+
+def _gemini_error(code: int, status: str, message: str) -> genai_errors.APIError:
+    payload = {"error": {"code": code, "status": status, "message": message}}
+    cls = genai_errors.ClientError if code < 500 else genai_errors.ServerError
+    return cls(code, payload)
+
+
+@pytest.mark.parametrize(
+    ("code", "status", "message", "expected"),
+    [
+        (400, "INVALID_ARGUMENT", "API key not valid. Please pass a valid API key.", "INVALID_KEY"),
+        (403, "PERMISSION_DENIED", "Method doesn't allow unregistered callers.", "INVALID_KEY"),
+        (429, "RESOURCE_EXHAUSTED", "You exceeded your current quota.", "RATE_LIMITED"),
+        (400, "INVALID_ARGUMENT", "Request blocked by safety filters.", "CONTENT_POLICY"),
+        (400, "FAILED_PRECONDITION", "User location is not supported for the API use.", "PROVIDER_CLIENT_ERROR"),
+        (404, "NOT_FOUND", "models/x is not found for API version v1beta.", "PROVIDER_CLIENT_ERROR"),
+        (504, "DEADLINE_EXCEEDED", "Deadline expired before operation could complete.", "TIMEOUT"),
+        (500, "INTERNAL", "An internal error has occurred.", "PROVIDER_SERVER_ERROR"),
+        (503, "UNAVAILABLE", "The model is overloaded.", "PROVIDER_SERVER_ERROR"),
+    ],
+)
+def test_gemini_sdk_errors_are_classified(code, status, message, expected):
+    got, msg = classify_provider_error(_gemini_error(code, status, message))
+    assert got == expected
+    assert msg == ERROR_USER_MESSAGES[expected]
+
+
+def test_gemini_error_detail_is_logged_not_shown():
+    exc = _gemini_error(429, "RESOURCE_EXHAUSTED", "quota for gemini-3-pro-image is 0")
+    _, msg = classify_provider_error(exc)
+    assert "gemini-3-pro" not in msg
+    described = describe_provider_error(exc)
+    assert "429" in described and "RESOURCE_EXHAUSTED" in described and "quota" in described
 
 
 def test_messages_never_leak_exception_detail():

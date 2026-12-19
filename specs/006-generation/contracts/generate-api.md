@@ -37,7 +37,7 @@ Content-Type: application/json
 
 **Notes for the implementing model**:
 
-- **No `model` field in the request.** The model is resolved server-side from the `provider` field per FR-004 (`openai → gpt-image-1.5`, `gemini → gemini-3-pro-image-preview`). The response echoes the resolved model for transparency and the DB row stores it, but the client does not send it.
+- **No `model` field in the request.** The model is resolved server-side from the `provider` field per FR-004 (`openai → gpt-image-1.5`, `gemini → gemini-3-pro-image`). The response echoes the resolved model for transparency and the DB row stores it, but the client does not send it.
 - `platform_preset` values are the exact identifiers in the spec's Reference Table A — no invention, no synonyms. Pydantic's `PlatformPresetEnum` will 422 any unknown value.
 - `logo_mode` values `watermark` and `both` require the brand to have an uploaded logo (FR-007). The frontend hides/disables these options when no logo exists. The server also validates server-side — see Error Responses below.
 

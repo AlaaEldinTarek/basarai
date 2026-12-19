@@ -4,6 +4,7 @@ import logging
 from google import genai
 from google.genai import types as genai_types
 
+from app.services.error_mapping import ERROR_USER_MESSAGES
 from app.services.providers.base import ProviderError, ProviderResult
 
 logger = logging.getLogger(__name__)
@@ -52,7 +53,40 @@ def gemini_generate(
                 request_id=getattr(response, "response_id", None),
             )
 
+    block_reason = _block_reason(response)
+    if block_reason:
+        logger.warning("gemini_generate: no image, blocked (%s)", block_reason)
+        raise ProviderError("CONTENT_POLICY", ERROR_USER_MESSAGES["CONTENT_POLICY"])
+
     raise ProviderError(
         "EMPTY_RESPONSE",
         "The provider returned no image. Please try again.",
     )
+
+
+# Finish reasons Gemini uses when it refuses to produce an image.
+_BLOCKING_FINISH_REASONS = {
+    "SAFETY",
+    "PROHIBITED_CONTENT",
+    "BLOCKLIST",
+    "SPII",
+    "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT",
+}
+
+
+def _enum_name(value: object) -> str:
+    return str(getattr(value, "name", value) or "")
+
+
+def _block_reason(response: object) -> str | None:
+    """Return why Gemini withheld the image, if it was a safety/policy block."""
+    feedback = getattr(response, "prompt_feedback", None)
+    prompt_block = _enum_name(getattr(feedback, "block_reason", None))
+    if prompt_block:
+        return f"prompt {prompt_block}"
+    for candidate in getattr(response, "candidates", None) or []:
+        finish = _enum_name(getattr(candidate, "finish_reason", None))
+        if finish in _BLOCKING_FINISH_REASONS:
+            return f"finish {finish}"
+    return None
