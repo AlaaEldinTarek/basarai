@@ -52,7 +52,7 @@ export function CanvasStage({
               <ImagePlus className="h-5 w-5" />
             </span>
             <p className="max-w-[26ch] font-display text-[24px] leading-tight text-[#475569]">
-              Describe what you see for {brandName}.
+              Describe what you see for <bdi>{brandName}</bdi>.
             </p>
             <p className="font-mono text-[12px] text-muted-foreground">
               {preset.shortLabel} · {aspectRatioLabel(preset.width, preset.height)} · {preset.width}×{preset.height}

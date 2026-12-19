@@ -38,7 +38,11 @@ export function StepReview({
         before="Ready to "
         emphasis="save"
         after="?"
-        helper={`${brandName} — a short interview so Basar can paint in its voice.`}
+        helper={
+          <>
+            <bdi>{brandName}</bdi> — a short interview so Basar can paint in its voice.
+          </>
+        }
       />
 
       <div className="overflow-hidden rounded-lg border border-border">

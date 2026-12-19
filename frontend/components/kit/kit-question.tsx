@@ -1,3 +1,5 @@
+import type { ReactNode } from 'react'
+
 export function KitQuestion({
   before,
   emphasis,
@@ -5,9 +7,9 @@ export function KitQuestion({
   helper,
 }: {
   before?: string
-  emphasis: string
+  emphasis: ReactNode
   after?: string
-  helper?: string
+  helper?: ReactNode
 }) {
   return (
     <div className="space-y-2">
