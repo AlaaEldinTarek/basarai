@@ -1,9 +1,9 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
-import { Check, Eye, EyeOff, ImagePlus, KeyRound, Palette } from 'lucide-react'
+import { Eye, EyeOff, ImagePlus, KeyRound, Palette } from 'lucide-react'
 import { isClerkAPIResponseError } from '@clerk/nextjs/errors'
 import { useAuth } from '@clerk/nextjs'
 import { useSignIn } from '@clerk/nextjs/legacy'
@@ -21,7 +21,11 @@ import {
   CardTitle,
 } from '@/components/ui/card'
 
-type LoginMethod = 'password' | 'link'
+type LoginMethod = 'password' | 'code'
+
+// Which Clerk step the emailed code answers: signing in with a code, or the
+// extra "verify this browser" step after a password on a new device.
+type CodeStep = 'first_factor' | 'second_factor'
 
 function isSessionExists(err: unknown): boolean {
   return isClerkAPIResponseError(err) && err.errors.some((e) => e.code === 'session_exists')
@@ -44,16 +48,8 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
-  const [checkingInbox, setCheckingInbox] = useState(false)
-  const [awaitingCode, setAwaitingCode] = useState(false)
+  const [codeStep, setCodeStep] = useState<CodeStep | null>(null)
   const [code, setCode] = useState('')
-  const cancelFlowRef = useRef<(() => void) | null>(null)
-
-  useEffect(() => {
-    return () => {
-      cancelFlowRef.current?.()
-    }
-  }, [])
 
   // Already signed in (e.g. reopened the site): go straight to the dashboard.
   useEffect(() => {
@@ -88,7 +84,8 @@ export default function LoginPage() {
             strategy: 'email_code',
             emailAddressId: factor.emailAddressId,
           })
-          setAwaitingCode(true)
+          setCode('')
+          setCodeStep('second_factor')
           return
         }
       }
@@ -111,7 +108,11 @@ export default function LoginPage() {
     setLoading(true)
 
     try {
-      const result = await signIn.attemptSecondFactor({ strategy: 'email_code', code: code.trim() })
+      const trimmed = code.trim()
+      const result =
+        codeStep === 'first_factor'
+          ? await signIn.attemptFirstFactor({ strategy: 'email_code', code: trimmed })
+          : await signIn.attemptSecondFactor({ strategy: 'email_code', code: trimmed })
       if (result.status === 'complete' && result.createdSessionId) {
         await setActive({ session: result.createdSessionId })
         window.location.assign('/brands')
@@ -129,56 +130,31 @@ export default function LoginPage() {
     }
   }
 
-  async function handleMagicLink(e: React.FormEvent) {
+  // Emailed one-time code. Unlike an email link, a code can be typed into any
+  // browser, so it works when the email is opened on another device or browser.
+  async function handleEmailCode(e: React.FormEvent) {
     e.preventDefault()
     setError(null)
     if (!isLoaded || !signIn || !setActive) return
     setLoading(true)
-    cancelFlowRef.current?.()
 
     try {
-      const { startEmailLinkFlow, cancelEmailLinkFlow } = signIn.createEmailLinkFlow()
-      cancelFlowRef.current = cancelEmailLinkFlow
-
       const created = await signIn.create({ identifier: email })
-      const emailLinkFactor = created.supportedFirstFactors?.find(
-        (factor): factor is Extract<typeof factor, { strategy: 'email_link' }> =>
-          factor.strategy === 'email_link',
+      const emailCodeFactor = created.supportedFirstFactors?.find(
+        (factor): factor is Extract<typeof factor, { strategy: 'email_code' }> =>
+          factor.strategy === 'email_code',
       )
-      if (!emailLinkFactor) {
-        setError('Email link sign-in is not available for this account.')
-        setLoading(false)
+      if (!emailCodeFactor) {
+        setError('Email code sign-in is not available for this account.')
         return
       }
-
-      setCheckingInbox(true)
-      setLoading(false)
-
-      const attempt = await startEmailLinkFlow({
-        emailAddressId: emailLinkFactor.emailAddressId,
-        redirectUrl: `${window.location.origin}/auth/verify`,
+      await signIn.prepareFirstFactor({
+        strategy: 'email_code',
+        emailAddressId: emailCodeFactor.emailAddressId,
       })
-
-      if (
-        attempt.firstFactorVerification.status === 'verified' &&
-        attempt.status === 'complete' &&
-        attempt.createdSessionId
-      ) {
-        await setActive({ session: attempt.createdSessionId })
-        window.location.assign('/brands')
-        return
-      }
-
-      if (attempt.firstFactorVerification.status === 'expired') {
-        setCheckingInbox(false)
-        setError('The email link has expired. Request a new one.')
-        return
-      }
-
-      setCheckingInbox(false)
-      setError('Unable to complete sign-in. Please try again.')
+      setCode('')
+      setCodeStep('first_factor')
     } catch (err) {
-      setCheckingInbox(false)
       if (isSessionExists(err)) {
         router.replace('/brands')
         return
@@ -187,6 +163,12 @@ export default function LoginPage() {
     } finally {
       setLoading(false)
     }
+  }
+
+  function backToLogin() {
+    setCodeStep(null)
+    setCode('')
+    setError(null)
   }
 
   return (
@@ -203,10 +185,12 @@ export default function LoginPage() {
         { icon: KeyRound, label: 'Bring your own OpenAI or Gemini key' },
       ]}
     >
-      {awaitingCode ? (
+      {codeStep ? (
         <Card className="shadow-sm">
           <CardHeader>
-            <CardTitle className="text-[22px] font-semibold tracking-tight">Verify this browser</CardTitle>
+            <CardTitle className="text-[22px] font-semibold tracking-tight">
+              {codeStep === 'first_factor' ? 'Check your inbox' : 'Verify this browser'}
+            </CardTitle>
             <CardDescription>
               We emailed a code to <strong className="text-foreground">{email}</strong>. Enter it to
               finish logging in.
@@ -231,35 +215,25 @@ export default function LoginPage() {
                 />
               </div>
             </CardContent>
-            <CardFooter>
+            <CardFooter className="flex flex-col gap-3">
               <Button type="submit" size="lg" className="w-full" disabled={loading || !code.trim()}>
                 {loading ? 'Verifying…' : 'Verify and log in'}
               </Button>
+              <Button type="button" variant="ghost" size="sm" onClick={backToLogin} disabled={loading}>
+                Use a different email
+              </Button>
             </CardFooter>
           </form>
-        </Card>
-      ) : checkingInbox ? (
-        <Card className="shadow-sm">
-          <CardHeader className="items-center text-center">
-            <span className="mb-2 inline-flex h-[46px] w-[46px] items-center justify-center rounded-full bg-[color-mix(in_srgb,hsl(var(--success))_14%,white)] text-success">
-              <Check className="h-5 w-5" />
-            </span>
-            <CardTitle className="text-[22px] font-semibold tracking-tight">Check your inbox</CardTitle>
-            <CardDescription>
-              We sent a sign-in link to <strong className="text-foreground">{email}</strong>. Open
-              it in this browser to continue.
-            </CardDescription>
-          </CardHeader>
         </Card>
       ) : (
         <Card className="shadow-sm">
           <CardHeader>
             <CardTitle className="text-[22px] font-semibold tracking-tight">Log in</CardTitle>
             <CardDescription>
-              Enter your email and password, or have us email you a link.
+              Enter your email and password, or have us email you a code.
             </CardDescription>
           </CardHeader>
-          <form onSubmit={method === 'password' ? handlePassword : handleMagicLink}>
+          <form onSubmit={method === 'password' ? handlePassword : handleEmailCode}>
             <CardContent className="space-y-4">
               {error && (
                 <div className="rounded-md bg-[color-mix(in_srgb,hsl(var(--destructive))_8%,white)] p-3 text-[13px] text-destructive">
@@ -273,7 +247,7 @@ export default function LoginPage() {
                 onChange={setMethod}
                 options={[
                   { value: 'password', label: 'Password' },
-                  { value: 'link', label: 'Email me a link' },
+                  { value: 'code', label: 'Email me a code' },
                 ]}
               />
               <div className="space-y-2">
@@ -318,10 +292,10 @@ export default function LoginPage() {
                 {loading
                   ? method === 'password'
                     ? 'Logging in…'
-                    : 'Sending link…'
+                    : 'Sending code…'
                   : method === 'password'
                     ? 'Log in'
-                    : 'Email me a link'}
+                    : 'Email me a code'}
               </Button>
               <p className="text-center text-[12px] text-muted-foreground">
                 Don&apos;t have an account?{' '}
