@@ -128,7 +128,7 @@ export function KitWizard({ brandId, brandName, initialKit }: KitWizardProps) {
           <KitStatusBadge status={isDirty ? 'in_progress' : savedStatus} />
         </div>
         <p className="mt-1 text-[14px] text-muted-foreground">
-          A short interview so Basar can paint in {brandName}&apos;s voice.
+          A short interview so Basar can paint in <bdi>{brandName}</bdi>&apos;s voice.
         </p>
       </div>
 

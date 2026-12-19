@@ -62,14 +62,14 @@ export function DeleteBrandDialog({
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle className="text-destructive">Delete {brand.name}?</DialogTitle>
+          <DialogTitle className="text-destructive">Delete <bdi>{brand.name}</bdi>?</DialogTitle>
           <DialogDescription>
             This removes the brand, its kit, keys, and history. This cannot be undone.
           </DialogDescription>
         </DialogHeader>
         <div>
           <p className="text-[13px]">
-            Type <strong>&quot;{brand.name}&quot;</strong> to confirm:
+            Type <strong>&quot;<bdi>{brand.name}</bdi>&quot;</strong> to confirm:
           </p>
           <Input
             type="text"

@@ -23,7 +23,11 @@ export function StepTagline({ answers, onChange, brandName }: StepProps) {
     <div className="space-y-6">
       <KitQuestion
         before="What's "
-        emphasis={`${brandName}'s`}
+        emphasis={
+          <>
+            <bdi>{brandName}</bdi>&apos;s
+          </>
+        }
         after=" tagline?"
         helper="Optional. A short line Basar can weave into the image brief."
       />
