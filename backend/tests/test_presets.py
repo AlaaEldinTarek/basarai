@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 
+import pytest
+
 from app.services.presets import (
     MODEL_FOR_PROVIDER,
     PLATFORM_PRESETS,
@@ -63,6 +65,38 @@ def test_build_download_filename_example_from_spec():
     dt = datetime(2026, 4, 11, 14, 30, 52, tzinfo=timezone.utc)
     result = build_download_filename("My Brand!", "instagram_post", dt)
     assert result == "my-brand-instagram_post-20260411-143052.png"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("قهوة", "قهوة"),
+        ("قهوة الصباح", "قهوة-الصباح"),
+        ("  مقهى!! النور  ", "مقهى-النور"),
+        ("Café بيت 2", "caf-بيت-2"),
+        ("متجر ٣٦٠", "متجر-٣٦٠"),
+        ("مُحَمَّد", "مُحَمَّد"),  # harakat stay attached, not split into hyphens
+        ("كـــافيه", "كافيه"),  # tatweel dropped
+        ("ماذا؟ لماذا، الآن؛", "ماذا-لماذا-الآن"),  # Arabic punctuation → hyphen
+        ("ﻗﻬﻮﺓ", "قهوة"),  # presentation forms normalised to base letters
+    ],
+)
+def test_sanitize_brand_name_keeps_arabic(raw, expected):
+    assert sanitize_brand_name(raw) == expected
+
+
+def test_sanitize_brand_name_arabic_truncation_at_40():
+    result = sanitize_brand_name("شركة " * 20)
+    assert 0 < len(result) <= 40
+    assert not result.endswith("-")
+    assert result != "brand"
+
+
+def test_build_download_filename_arabic_brand():
+    dt = datetime(2026, 4, 11, 14, 30, 52, tzinfo=timezone.utc)
+    result = build_download_filename("قهوة الصباح", "instagram_post", dt)
+    assert result == "قهوة-الصباح-instagram_post-20260411-143052.png"
+    assert "brand" not in result
 
 
 def test_build_download_filename_converts_to_utc():
