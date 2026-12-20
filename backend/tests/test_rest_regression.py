@@ -503,6 +503,24 @@ def test_delete_generation_storage_failure_is_502_and_keeps_row(api, db):
     assert any(g["id"] == GEN_ID for g in db.tables["generations"])
 
 
+def test_delete_generation_with_already_missing_image_deletes_row(api, db):
+    db.storage_remove_error = FakeStorageError("Object not found", status=404, code="NotFound")
+
+    resp = api.delete(f"/brands/{BRAND_ID}/generations/{GEN_ID}")
+
+    assert resp.status_code == 204
+    assert all(g["id"] != GEN_ID for g in db.tables["generations"])
+
+
+def test_delete_failed_generation_without_image_skips_storage(api, db):
+    db.storage_remove_error = FakeStorageError("must not be called")
+
+    resp = api.delete(f"/brands/{BRAND_ID}/generations/{FAILED_GEN_ID}")
+
+    assert resp.status_code == 204
+    assert all(g["id"] != FAILED_GEN_ID for g in db.tables["generations"])
+
+
 def test_delete_generation_db_failure_is_502(api, db):
     db.write_errors[("generations", "delete")] = RuntimeError("db down")
 
