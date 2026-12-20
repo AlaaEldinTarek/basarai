@@ -26,6 +26,13 @@ FAILED_GEN_ID = "20000000-0000-0000-0000-000000000002"
 PENDING_GEN_ID = "20000000-0000-0000-0000-000000000003"
 MISSING_ID = "99999999-0000-0000-0000-000000000000"
 IMAGE_BASE = "http://127.0.0.1:54321/storage/v1/object/public/brand-assets/"
+PRIVATE_BUCKET = "brand-generations"
+SIGNED_BASE = "http://127.0.0.1:54321/storage/v1/object/sign/brand-generations/"
+DAY_TOKEN = "?token=fake-token-expires-in-86400"
+
+
+def _signed(path: str) -> str:
+    return f"{SIGNED_BASE}{path}{DAY_TOKEN}"
 
 
 def _png(width=64, height=64) -> bytes:
@@ -112,7 +119,7 @@ def db(monkeypatch):
             completed_at=None,
         ),
     ]
-    fake.files[f"brands/{BRAND_ID}/generations/{GEN_ID}.png"] = b"img"
+    fake.bucket(PRIVATE_BUCKET)[f"brands/{BRAND_ID}/generations/{GEN_ID}.png"] = _png()
     patch_everywhere(monkeypatch, "get_service_client", lambda: fake)
     return fake
 
@@ -224,7 +231,7 @@ def test_delete_brand_removes_images_secrets_and_row(api, db):
 
     assert resp.status_code == 204
     assert all(b["id"] != BRAND_ID for b in db.tables["brands"])
-    assert db.files == {}
+    assert db.bucket(PRIVATE_BUCKET) == {}
     assert db.deleted_secrets == ["secret-1"]
 
 
@@ -307,11 +314,11 @@ def test_generate_success_returns_succeeded_generation(api, db, provider_calls):
     assert body["model"] == "gpt-image-2"
     assert (body["width"], body["height"]) == (1080, 1080)
     assert body["logo_mode"] == "none"
-    assert body["image_url"] == f"{IMAGE_BASE}brands/{BRAND_ID}/generations/{body['id']}.png"
+    assert body["image_url"] == _signed(f"brands/{BRAND_ID}/generations/{body['id']}.png")
     assert re.fullmatch(r"acme-coffee-instagram_post-\d{8}-\d{6}\.png", body["download_filename"])
     assert body["error_code"] is None
     assert provider_calls[0]["api_key"] == "sk-test"
-    stored = db.files[f"brands/{BRAND_ID}/generations/{body['id']}.png"]
+    stored = db.bucket(PRIVATE_BUCKET)[f"brands/{BRAND_ID}/generations/{body['id']}.png"]
     assert Image.open(io.BytesIO(stored)).size == (1080, 1080)
 
 
@@ -416,7 +423,8 @@ def test_history_lists_terminal_generations_newest_first(api):
         "height": 1080,
         "logo_mode": "none",
         "status": "succeeded",
-        "image_url": f"{IMAGE_BASE}brands/{BRAND_ID}/generations/{GEN_ID}.png",
+        "image_url": _signed(f"brands/{BRAND_ID}/generations/{GEN_ID}.png"),
+        "preview_url": None,
         "error_message": None,
         "created_at": "2026-06-07T12:30:00Z",
         "completed_at": "2026-06-07T12:30:15Z",
@@ -462,7 +470,8 @@ def test_detail_returns_full_generation(api):
         "logo_mode": "none",
         "status": "succeeded",
         "provider_request_id": "req_abc",
-        "image_url": f"{IMAGE_BASE}brands/{BRAND_ID}/generations/{GEN_ID}.png",
+        "image_url": _signed(f"brands/{BRAND_ID}/generations/{GEN_ID}.png"),
+        "preview_url": _signed(f"brands/{BRAND_ID}/generations/{GEN_ID}.preview.jpg"),
         "download_filename": "acme-coffee-instagram_post-20260607-123015.png",
         "error_code": None,
         "error_message": None,
@@ -486,7 +495,7 @@ def test_delete_generation_removes_image_and_row(api, db):
 
     assert resp.status_code == 204
     assert all(g["id"] != GEN_ID for g in db.tables["generations"])
-    assert db.files == {}
+    assert db.bucket(PRIVATE_BUCKET) == {}
 
 
 def test_delete_missing_generation_is_404(api):
@@ -532,4 +541,132 @@ def test_delete_generation_db_failure_is_502(api, db):
 def test_delete_generation_through_brand_not_owned_is_404(api, db):
     _brand_not_found(api.delete(f"/brands/{OTHER_BRAND_ID}/generations/{GEN_ID}"))
     assert any(g["id"] == GEN_ID for g in db.tables["generations"])
+
+
+# --- private storage and signed URLs ----------------------------------------
+
+FOREIGN_GEN_ID = "20000000-0000-0000-0000-000000000009"
+FOREIGN_IMAGE = f"brands/{OTHER_BRAND_ID}/generations/{FOREIGN_GEN_ID}.png"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        f"/brands/{OTHER_BRAND_ID}/generations",
+        f"/brands/{OTHER_BRAND_ID}/generations/{FOREIGN_GEN_ID}",
+    ],
+)
+def test_no_signed_url_is_issued_for_a_brand_the_caller_does_not_own(api, db, path):
+    db.tables["generations"].append(
+        _generation(id=FOREIGN_GEN_ID, brand_id=OTHER_BRAND_ID, image_path=FOREIGN_IMAGE)
+    )
+    db.bucket(PRIVATE_BUCKET)[FOREIGN_IMAGE] = _png()
+
+    _brand_not_found(api.get(path))
+    assert db.signed_urls == []
+
+
+def test_generated_image_is_not_written_to_the_public_bucket(api, db, provider_calls):
+    body = _generate(api).json()
+
+    assert f"brands/{BRAND_ID}/generations/{body['id']}.png" not in db.files
+
+
+def test_history_with_missing_private_object_returns_null_image_url(api, db):
+    db.bucket(PRIVATE_BUCKET).clear()
+
+    resp = api.get(f"/brands/{BRAND_ID}/generations")
+
+    assert resp.status_code == 200
+    assert resp.json()["items"][0]["image_url"] is None
+
+
+# --- previews ---------------------------------------------------------------
+
+PREVIEW_PATH = f"brands/{BRAND_ID}/generations/{GEN_ID}.preview.jpg"
+
+
+def _jpeg(width=64, height=64) -> bytes:
+    out = io.BytesIO()
+    Image.new("RGB", (width, height), (1, 2, 3)).save(out, format="JPEG")
+    return out.getvalue()
+
+
+def test_generate_stores_a_jpeg_preview_next_to_the_original(api, db, provider_calls):
+    body = _generate(api, platform_preset="instagram_story").json()
+
+    preview_path = f"brands/{BRAND_ID}/generations/{body['id']}.preview.jpg"
+    preview = Image.open(io.BytesIO(db.bucket(PRIVATE_BUCKET)[preview_path]))
+    assert (preview.format, preview.size) == ("JPEG", (288, 512))
+    assert _new_generation(db)["preview_path"] == preview_path
+
+
+def test_preview_failure_does_not_fail_a_succeeded_generation(api, db, provider_calls):
+    db.upload_errors_by_suffix[".preview.jpg"] = FakeStorageError("storage hiccup")
+
+    resp = _generate(api)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "succeeded"
+    row = _new_generation(db)
+    assert (row["status"], row.get("preview_path")) == ("succeeded", None)
+
+
+def test_history_and_detail_return_a_signed_preview_url_when_one_exists(api, db):
+    db.tables["generations"][0]["preview_path"] = PREVIEW_PATH
+    db.bucket(PRIVATE_BUCKET)[PREVIEW_PATH] = _jpeg()
+
+    item = api.get(f"/brands/{BRAND_ID}/generations").json()["items"][0]
+    detail = api.get(f"/brands/{BRAND_ID}/generations/{GEN_ID}").json()
+
+    assert item["preview_url"] == _signed(PREVIEW_PATH)
+    assert detail["preview_url"] == _signed(PREVIEW_PATH)
+
+
+def test_detail_creates_a_missing_preview_lazily_once(api, db):
+    first = api.get(f"/brands/{BRAND_ID}/generations/{GEN_ID}").json()
+    stored = db.bucket(PRIVATE_BUCKET)[PREVIEW_PATH]
+    second = api.get(f"/brands/{BRAND_ID}/generations/{GEN_ID}").json()
+
+    assert first["preview_url"] == _signed(PREVIEW_PATH)
+    assert second["preview_url"] == _signed(PREVIEW_PATH)
+    assert Image.open(io.BytesIO(stored)).format == "JPEG"
+    assert db.tables["generations"][0]["preview_path"] == PREVIEW_PATH
+    assert db.bucket(PRIVATE_BUCKET)[PREVIEW_PATH] is stored
+
+
+def test_lazy_preview_failure_still_returns_the_generation(api, db):
+    db.upload_errors_by_suffix[".preview.jpg"] = FakeStorageError("storage hiccup")
+
+    resp = api.get(f"/brands/{BRAND_ID}/generations/{GEN_ID}")
+
+    assert resp.status_code == 200
+    assert resp.json()["preview_url"] is None
+    assert resp.json()["image_url"] == _signed(f"brands/{BRAND_ID}/generations/{GEN_ID}.png")
+
+
+def test_delete_generation_removes_original_and_preview(api, db):
+    db.tables["generations"][0]["preview_path"] = PREVIEW_PATH
+    db.bucket(PRIVATE_BUCKET)[PREVIEW_PATH] = _jpeg()
+
+    assert api.delete(f"/brands/{BRAND_ID}/generations/{GEN_ID}").status_code == 204
+    assert db.bucket(PRIVATE_BUCKET) == {}
+
+
+def test_delete_generation_also_removes_a_not_yet_migrated_public_copy(api, db):
+    path = f"brands/{BRAND_ID}/generations/{GEN_ID}.png"
+    db.files[path] = _png()
+
+    assert api.delete(f"/brands/{BRAND_ID}/generations/{GEN_ID}").status_code == 204
+    assert path not in db.files
+
+
+def test_delete_brand_removes_originals_and_previews(api, db):
+    db.tables["generations"][0]["preview_path"] = PREVIEW_PATH
+    db.bucket(PRIVATE_BUCKET)[PREVIEW_PATH] = _jpeg()
+
+    resp = api.request("DELETE", f"/brands/{BRAND_ID}", json={"confirm_name": "Acme Coffee"})
+
+    assert resp.status_code == 204
+    assert db.bucket(PRIVATE_BUCKET) == {}
 
