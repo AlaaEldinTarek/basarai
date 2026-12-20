@@ -1,0 +1,227 @@
+"""In-memory stand-in for the Supabase service client.
+
+Models only the slice of the postgrest/storage/rpc surface the app uses, with
+the behaviours the real client has: ``maybe_single`` returns ``None`` when no
+row matches, writes return the affected rows, storage keeps bytes by path.
+"""
+
+import sys
+from types import SimpleNamespace
+from uuid import uuid4
+
+from storage3.exceptions import StorageException
+
+FIXED_TIMESTAMP = "2026-06-07T12:00:00+00:00"
+
+
+class FakeStorageError(StorageException):
+    def __init__(self, message: str, status: int = 500, code: str = "StorageError"):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.code = code
+
+
+class _Bucket:
+    def __init__(self, store: "FakeSupabase"):
+        self._store = store
+
+    def upload(self, path, data, options=None):
+        if self._store.storage_upload_error is not None:
+            raise self._store.storage_upload_error
+        self._store.files[path] = data
+        return SimpleNamespace(path=path)
+
+    def download(self, path):
+        return self._store.files[path]
+
+    def remove(self, paths):
+        if self._store.storage_remove_error is not None:
+            raise self._store.storage_remove_error
+        for path in paths:
+            self._store.files.pop(path, None)
+        return []
+
+
+class _Storage:
+    def __init__(self, store: "FakeSupabase"):
+        self._store = store
+
+    def from_(self, _bucket):
+        return _Bucket(self._store)
+
+
+class _Not:
+    def __init__(self, query: "_Query"):
+        self._query = query
+
+    def is_(self, column, value):
+        assert value == "null"
+        self._query._filters.append(lambda r: r.get(column) is not None)
+        return self._query
+
+
+class _Query:
+    def __init__(self, store: "FakeSupabase", table: str):
+        self._store = store
+        self._table = table
+        self._filters = []
+        self._action = "select"
+        self._payload = None
+        self._on_conflict = None
+        self._single = None
+        self._order = []
+        self._limit = None
+
+    # filters
+    def select(self, *_args, **_kwargs):
+        return self
+
+    def eq(self, column, value):
+        self._filters.append(lambda r: r.get(column) == value)
+        return self
+
+    def in_(self, column, values):
+        values = list(values)
+        self._filters.append(lambda r: r.get(column) in values)
+        return self
+
+    @property
+    def not_(self):
+        return _Not(self)
+
+    def order(self, column, desc=False):
+        self._order.append((column, desc))
+        return self
+
+    def limit(self, n):
+        self._limit = n
+        return self
+
+    def maybe_single(self):
+        self._single = "maybe"
+        return self
+
+    def single(self):
+        self._single = "single"
+        return self
+
+    # writes
+    def insert(self, payload):
+        self._action, self._payload = "insert", payload
+        return self
+
+    def update(self, payload):
+        self._action, self._payload = "update", payload
+        return self
+
+    def upsert(self, payload, on_conflict=None):
+        self._action, self._payload, self._on_conflict = "upsert", payload, on_conflict
+        return self
+
+    def delete(self):
+        self._action = "delete"
+        return self
+
+    def _matching(self):
+        rows = self._store.tables.setdefault(self._table, [])
+        return [r for r in rows if all(f(r) for f in self._filters)]
+
+    def execute(self):
+        error = self._store.write_errors.get((self._table, self._action))
+        if error is not None:
+            raise error
+        rows = self._store.tables.setdefault(self._table, [])
+        if self._action == "insert":
+            row = self._store.with_defaults(self._table, dict(self._payload))
+            rows.append(row)
+            return SimpleNamespace(data=[dict(row)])
+        if self._action == "update":
+            matched = self._matching()
+            for r in matched:
+                r.update(self._payload)
+                if "updated_at" in r:
+                    r["updated_at"] = FIXED_TIMESTAMP
+            return SimpleNamespace(data=[dict(r) for r in matched])
+        if self._action == "upsert":
+            key = self._on_conflict
+            existing = next((r for r in rows if r.get(key) == self._payload[key]), None)
+            if existing is None:
+                existing = self._store.with_defaults(self._table, dict(self._payload))
+                rows.append(existing)
+            else:
+                existing.update(self._payload)
+            return SimpleNamespace(data=[dict(existing)])
+        if self._action == "delete":
+            matched = self._matching()
+            self._store.tables[self._table] = [r for r in rows if r not in matched]
+            return SimpleNamespace(data=[dict(r) for r in matched])
+
+        matched = [dict(r) for r in self._matching()]
+        for column, desc in reversed(self._order):
+            matched.sort(key=lambda r, c=column: r.get(c) or "", reverse=desc)
+        if self._limit is not None:
+            matched = matched[: self._limit]
+        if self._single == "maybe":
+            return SimpleNamespace(data=matched[0]) if matched else None
+        if self._single == "single":
+            if not matched:
+                raise RuntimeError("no rows")
+            return SimpleNamespace(data=matched[0])
+        return SimpleNamespace(data=matched)
+
+
+class _Rpc:
+    def __init__(self, data):
+        self._data = data
+
+    def execute(self):
+        return SimpleNamespace(data=self._data)
+
+
+class FakeSupabase:
+    def __init__(self):
+        self.tables: dict[str, list[dict]] = {}
+        self.files: dict[str, bytes] = {}
+        self.secrets: dict[str, str] = {}
+        self.deleted_secrets: list[str] = []
+        self.storage_remove_error: Exception | None = None
+        self.storage_upload_error: Exception | None = None
+        self.write_errors: dict[tuple[str, str], Exception] = {}
+        self.storage = _Storage(self)
+
+    def with_defaults(self, table, row):
+        row.setdefault("id", str(uuid4()))
+        row.setdefault("created_at", FIXED_TIMESTAMP)
+        if table in ("brands", "brand_kits"):
+            row.setdefault("updated_at", FIXED_TIMESTAMP)
+        if table == "brands":
+            row.setdefault("logo_path", None)
+            row.setdefault("agent_access_enabled", False)
+        return row
+
+    def table(self, name):
+        return _Query(self, name)
+
+    def rpc(self, name, params):
+        if name == "read_vault_secret":
+            return _Rpc(self.secrets.get(params["secret_id"]))
+        if name == "delete_vault_secret":
+            self.deleted_secrets.append(params["secret_id"])
+            return _Rpc(None)
+        if name == "insert_vault_secret":
+            secret_id = str(uuid4())
+            self.secrets[secret_id] = params["secret"]
+            return _Rpc(secret_id)
+        raise NotImplementedError(name)
+
+
+def patch_everywhere(monkeypatch, name, value):
+    """Replace ``name`` in every loaded ``app`` module that imported it.
+
+    Lets tests swap a boundary (the Supabase client, a provider call) without
+    knowing which internal module currently holds the reference.
+    """
+    for module_name, module in list(sys.modules.items()):
+        if (module_name == "app" or module_name.startswith("app.")) and hasattr(module, name):
+            monkeypatch.setattr(module, name, value)
