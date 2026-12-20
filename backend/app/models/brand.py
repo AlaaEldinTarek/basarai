@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, StrictBool, field_validator
 
 
 def _validate_brand_name(v: str) -> str:
@@ -47,6 +47,12 @@ class BrandListItem(BaseModel):
 
 class DeleteBrandRequest(BaseModel):
     confirm_name: str
+
+
+class AgentAccess(BaseModel):
+    """A Brand's Agent Access switch: whether Agent Connections may see and use it."""
+
+    agent_access_enabled: StrictBool
 
 
 class LogoUploadResponse(BaseModel):

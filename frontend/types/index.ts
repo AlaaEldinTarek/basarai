@@ -50,6 +50,10 @@ export interface LogoUploadResponse {
   logo_url: string
 }
 
+export interface AgentAccess {
+  agent_access_enabled: boolean
+}
+
 export interface ProviderKey {
   id: string
   provider: 'openai' | 'gemini'

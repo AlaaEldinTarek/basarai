@@ -602,9 +602,10 @@ def list_history(
     provider: str | None = None,
     status: str | None = None,
     cursor: str | None = None,
+    for_agent: bool = False,
 ) -> GenerationHistoryPage:
     """A page of an owned brand's finished Generations, newest first."""
-    get_owned_brand(user_id, brand_id)
+    get_owned_brand(user_id, brand_id, for_agent=for_agent)
 
     if provider is not None and provider not in _PROVIDERS:
         raise ValidationError("VALIDATION_ERROR", f"Invalid provider filter: {provider}")
@@ -679,9 +680,11 @@ def _find_generation(brand_id, generation_id) -> dict:
     return result.data
 
 
-def get_generation(user_id: str, brand_id, generation_id) -> GenerationDetailResponse:
+def get_generation(
+    user_id: str, brand_id, generation_id, *, for_agent: bool = False
+) -> GenerationDetailResponse:
     """A finished Generation of an owned brand; in-flight ones are not found."""
-    brand = get_owned_brand(user_id, brand_id)
+    brand = get_owned_brand(user_id, brand_id, for_agent=for_agent)
     row = _find_generation(brand_id, generation_id)
     if row["status"] not in _TERMINAL_STATUSES:
         raise _generation_not_found()

@@ -28,17 +28,22 @@ _LOGO_FORMATS = {
 }
 
 
-def get_owned_brand(user_id: str, brand_id) -> dict:
-    """Return the brand row if ``user_id`` owns it, else raise BRAND_NOT_FOUND."""
-    result = (
+def get_owned_brand(user_id: str, brand_id, *, for_agent: bool = False) -> dict:
+    """Return the brand row if ``user_id`` owns it, else raise BRAND_NOT_FOUND.
+
+    With ``for_agent`` the brand must also have Agent Access on; a brand with it
+    off is reported exactly like a missing one.
+    """
+    query = (
         get_service_client()
         .table("brands")
         .select("*")
         .eq("id", str(brand_id))
         .eq("owner_user_id", user_id)
-        .maybe_single()
-        .execute()
     )
+    if for_agent:
+        query = query.eq("agent_access_enabled", True)
+    result = query.maybe_single().execute()
     if result is None or result.data is None:
         raise brand_not_found()
     return result.data
@@ -85,15 +90,13 @@ def _raise_if_duplicate_name(error: APIError) -> None:
         ) from error
 
 
-def list_brands(user_id: str) -> list[BrandListItem]:
+def list_brands(user_id: str, *, for_agent: bool = False) -> list[BrandListItem]:
+    """The user's brands, newest first; only those with Agent Access for agents."""
     client = get_service_client()
-    result = (
-        client.table("brands")
-        .select("*")
-        .eq("owner_user_id", user_id)
-        .order("created_at", desc=True)
-        .execute()
-    )
+    query = client.table("brands").select("*").eq("owner_user_id", user_id)
+    if for_agent:
+        query = query.eq("agent_access_enabled", True)
+    result = query.order("created_at", desc=True).execute()
     rows = result.data or []
     kit_statuses: dict[str, str] = {}
     if rows:
@@ -117,8 +120,34 @@ def list_brands(user_id: str) -> list[BrandListItem]:
     ]
 
 
-def get_brand(user_id: str, brand_id) -> BrandResponse:
-    return _to_response(get_owned_brand(user_id, brand_id))
+def get_brand(user_id: str, brand_id, *, for_agent: bool = False) -> BrandResponse:
+    return _to_response(get_owned_brand(user_id, brand_id, for_agent=for_agent))
+
+
+def get_agent_access(user_id: str, brand_id) -> bool:
+    """Whether an owned brand is open to Agent Connections."""
+    return bool(get_owned_brand(user_id, brand_id).get("agent_access_enabled"))
+
+
+def set_agent_access(user_id: str, brand_id, *, enabled: bool) -> bool:
+    """Turn Agent Access on or off for an owned brand and return the new value.
+
+    Turning it off never touches work already queued: the recheck right before
+    Dispatch cancels any agent Generation of a brand whose access is off, and
+    turning it back on never restarts what was cancelled.
+    """
+    get_owned_brand(user_id, brand_id)
+    result = (
+        get_service_client()
+        .table("brands")
+        .update({"agent_access_enabled": enabled})
+        .eq("id", str(brand_id))
+        .eq("owner_user_id", user_id)
+        .execute()
+    )
+    if not result.data:
+        raise brand_not_found()
+    return bool(result.data[0]["agent_access_enabled"])
 
 
 def create_brand(user_id: str, name: str) -> BrandResponse:
