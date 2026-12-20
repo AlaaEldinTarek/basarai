@@ -1,11 +1,11 @@
 import logging
-from typing import Optional
 from uuid import uuid4
-from fastapi import Depends, HTTPException, status
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from pydantic import BaseModel
+
 import jwt
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import PyJWKClient, PyJWKClientConnectionError, PyJWKClientError, PyJWTError
+from pydantic import BaseModel
 
 from app.config import settings
 from app.core.supabase import get_service_client
@@ -89,7 +89,7 @@ def resolve_profile(clerk_id: str) -> str:
 
 
 def get_current_user(
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
 ) -> User:
     if credentials is None:
         raise _auth_error(

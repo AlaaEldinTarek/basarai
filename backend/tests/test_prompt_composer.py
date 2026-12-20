@@ -1,11 +1,11 @@
+from app.services.presets import PLATFORM_PRESETS
 from app.services.prompt_composer import (
-    BrandContext,
-    PlatformContext,
     PLATFORM_NOTES,
     TONE_STYLE_MAP,
+    BrandContext,
+    PlatformContext,
     compose_full_prompt,
 )
-from app.services.presets import PLATFORM_PRESETS
 
 USER_PROMPT = "A modern minimal office"
 

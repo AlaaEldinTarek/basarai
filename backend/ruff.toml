@@ -1,0 +1,19 @@
+target-version = "py313"
+
+[lint]
+# Best-effort cleanup and bookkeeping paths deliberately catch any exception,
+# log it, and carry on (e.g. storage/vault cleanup when deleting a brand).
+ignore = ["BLE001"]
+
+[lint.flake8-bugbear]
+# FastAPI's dependency markers are meant to be called in parameter defaults.
+extend-immutable-calls = [
+    "fastapi.Body",
+    "fastapi.Depends",
+    "fastapi.File",
+    "fastapi.Form",
+    "fastapi.Header",
+    "fastapi.Path",
+    "fastapi.Query",
+    "fastapi.Security",
+]

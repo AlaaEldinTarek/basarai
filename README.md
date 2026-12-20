@@ -113,7 +113,7 @@ cd backend
 cp .env.example .env   # fill in Supabase and Clerk credentials (see step 2 above)
 python -m venv venv
 source venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt   # app deps + ruff for `make lint`
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 

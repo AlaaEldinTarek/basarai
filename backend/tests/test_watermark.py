@@ -40,7 +40,7 @@ def test_watermark_modifies_bottom_right_region():
 
     assert out.getpixel((10, 10)) == (255, 0, 0)
 
-    logo_w = int(round(1080 * WATERMARK_SCALE))
+    logo_w = round(1080 * WATERMARK_SCALE)
     cx = 1080 - WATERMARK_MARGIN_PX - logo_w // 2
     cy = 1080 - WATERMARK_MARGIN_PX - logo_w // 2
     pixel = out.getpixel((cx, cy))

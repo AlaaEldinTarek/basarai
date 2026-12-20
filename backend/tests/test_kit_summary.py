@@ -1,4 +1,4 @@
-from app.services.kit_summary import derive_status, derive_summary, KitStatusEnum
+from app.services.kit_summary import KitStatusEnum, derive_status, derive_summary
 
 
 def test_derive_status_not_started_when_all_none():
