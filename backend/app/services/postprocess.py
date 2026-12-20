@@ -12,8 +12,8 @@ def resize_to_preset(
 
     img_w, img_h = image.size
     scale = max(target_width / img_w, target_height / img_h)
-    new_w = int(round(img_w * scale))
-    new_h = int(round(img_h * scale))
+    new_w = round(img_w * scale)
+    new_h = round(img_h * scale)
     image = image.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
     left = (new_w - target_width) // 2

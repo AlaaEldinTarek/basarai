@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from fastapi import HTTPException
@@ -66,7 +66,7 @@ def _make_admin_brand_item(**overrides):
         "kit_status": "complete",
         "generation_count": 4,
         "has_active_key": True,
-        "created_at": datetime(2026, 6, 19, 12, 30, tzinfo=timezone.utc),
+        "created_at": datetime(2026, 6, 19, 12, 30, tzinfo=UTC),
     }
     base.update(overrides)
     return AdminBrandListItem(**base)

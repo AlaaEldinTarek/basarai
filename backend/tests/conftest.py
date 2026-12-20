@@ -12,7 +12,7 @@ os.environ.setdefault(
     "http://localhost:3000,http://localhost:3001",
 )
 
-from app.main import app  # noqa: E402
+from app.main import app
 
 
 @pytest.fixture

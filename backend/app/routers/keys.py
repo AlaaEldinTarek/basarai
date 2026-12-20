@@ -1,12 +1,12 @@
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.core.auth import User, get_current_user
 from app.core.supabase import get_service_client
-from app.core.vault import store_secret, read_secret, delete_secret
+from app.core.vault import delete_secret, read_secret, store_secret
 from app.models.provider_key import (
     AddKeyRequest,
     ProviderKeyResponse,
@@ -110,7 +110,7 @@ async def add_key(
 
     # Validate BEFORE touching active status so failures don't orphan the old key
     is_valid, validation_error = await validate_provider_key(body.provider, body.key)
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
 
     deactivated_key_id = None
     try:
@@ -181,7 +181,7 @@ async def validate_key(
 
     is_valid, error_message = await validate_provider_key(key["provider"], api_key)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     update_data: dict = {
         "last_validated_at": now.isoformat(),

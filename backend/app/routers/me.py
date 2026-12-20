@@ -1,6 +1,8 @@
 import logging
 from uuid import uuid4
+
 from fastapi import APIRouter, Depends, HTTPException, status
+
 from app.core.auth import User, get_current_user, is_admin_email
 from app.core.supabase import get_service_client
 from app.models.profile import ProfileResponse, UpdateProfileRequest
