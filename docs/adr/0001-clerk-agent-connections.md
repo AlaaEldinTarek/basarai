@@ -1,6 +1,6 @@
 # Use Clerk OAuth and enforce Agent Connections in Basar
 
-**Proposed pending a Clerk reconnection test.**
+**Proposed pending the Clerk reconnection spike ([#13](https://github.com/AlaaEldinTarek/basarai/issues/13)).** Implementation is tracked in [#12](https://github.com/AlaaEldinTarek/basarai/issues/12).
 
 An Agent Client can spend money using a Brand's Provider Key. Verify opaque OAuth tokens with Clerk on each MCP request and check a local Agent Connection so users can disconnect immediately in Basar. Keep web sign-in unchanged.
 
