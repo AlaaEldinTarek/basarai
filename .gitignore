@@ -237,3 +237,5 @@ credentials.json
 .agents/
 .specs/
 .specify
+# Clerk spike #13 captures and raw tokens (scripts/clerk-spike)
+scripts/clerk-spike/out/
