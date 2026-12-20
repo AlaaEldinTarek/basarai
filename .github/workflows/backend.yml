@@ -5,11 +5,13 @@ on:
     branches: [master]
     paths:
       - "backend/**"
+      - "supabase/migrations/**"
       - ".github/workflows/backend.yml"
   push:
     branches: [master]
     paths:
       - "backend/**"
+      - "supabase/migrations/**"
       - ".github/workflows/backend.yml"
 
 permissions:
@@ -22,6 +24,20 @@ concurrency:
 jobs:
   test-and-lint:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
     defaults:
       run:
         working-directory: backend

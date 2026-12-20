@@ -20,10 +20,12 @@ from app.models.generation import (
     GenerationHistoryPage,
     GenerationHistoryStatusEnum,
     GenerationResponse,
+    GenerationSourceEnum,
     LogoModeEnum,
     PlatformPresetEnum,
     ProviderEnum,
 )
+from app.services import generation_requests
 from app.services.brands import get_owned_brand
 from app.services.error_mapping import classify_provider_error, describe_provider_error
 from app.services.errors import (
@@ -323,6 +325,36 @@ async def _call_provider(plan: GenerationPlan, api_key: str, full_prompt: str, g
         raise ProviderError(code, user_msg) from exc
 
 
+def _replay(reservation: generation_requests.Reservation, brand_id, brand_name: str) -> GenerationResponse:
+    """The existing outcome of a Generation Request, without starting new work."""
+    generation_requests.raise_if_conflict(reservation)
+    try:
+        row = _find_generation(brand_id, reservation.generation_id)
+    except NotFoundError:
+        logger.info(
+            "generate replay of deleted generation request_id=%s brand_id=%s",
+            reservation.request_id, brand_id,
+        )
+        raise
+    logger.info(
+        "generate replay request_id=%s generation_id=%s brand_id=%s status=%s",
+        reservation.request_id, row["id"], brand_id, row["status"],
+    )
+    if row["status"] == "failed":
+        code = row.get("error_code") or "INTERNAL_ERROR"
+        if code == "INTERNAL_ERROR":
+            raise InternalError(code, "Something went wrong. Please try again.")
+        raise UpstreamError(code, row.get("error_message") or "")
+    return build_generation_response(row, brand_name)
+
+
+def _finish_request(request_id: str, state: str) -> None:
+    try:
+        generation_requests.finish(request_id, state)
+    except Exception:
+        logger.exception("failed to finish generation request request_id=%s state=%s", request_id, state)
+
+
 async def generate(
     user_id: str,
     brand_id,
@@ -331,14 +363,37 @@ async def generate(
     provider,
     platform_preset,
     logo_mode=LogoModeEnum.none,
+    idempotency_key: str | None,
+    source: GenerationSourceEnum,
+    client_name: str | None = None,
+    client_version: str | None = None,
 ) -> GenerationResponse:
-    """Run one Generation for an owned brand and return its stored outcome.
+    """Run one Generation Request for an owned brand and return its stored outcome.
 
-    Provider failures are recorded on the Generation and raised as UpstreamError
-    with the provider error code; anything else is recorded as INTERNAL_ERROR.
+    A request with an idempotency key already seen for this user returns the
+    original outcome without new work, or IDEMPOTENCY_CONFLICT if the inputs
+    differ. Without a key the request is treated as new. Provider failures are
+    recorded on the Generation and raised as UpstreamError with the provider
+    error code; anything else is recorded as INTERNAL_ERROR.
     """
     brand = get_owned_brand(user_id, brand_id)
     brand_name = brand["name"]
+    key = (
+        generation_requests.validate_key(idempotency_key)
+        if idempotency_key is not None
+        else str(uuid4())
+    )
+    fingerprint = generation_requests.fingerprint(
+        brand_id=brand_id,
+        prompt=prompt,
+        provider=provider,
+        platform_preset=platform_preset,
+        logo_mode=logo_mode,
+    )
+    existing = generation_requests.find(user_id, key, fingerprint)
+    if existing is not None:
+        return _replay(existing, brand_id, brand_name)
+
     plan = validate_generation_request(
         brand, provider=provider, platform_preset=platform_preset, logo_mode=logo_mode
     )
@@ -351,27 +406,32 @@ async def generate(
     )
     brand_context = _brand_kit_context(brand_id, brand_name)
 
-    generation_id = uuid4()
+    reservation = generation_requests.reserve(
+        user_id,
+        key,
+        fingerprint,
+        brand_id=brand_id,
+        prompt=prompt,
+        provider=plan.provider.value,
+        model=plan.model,
+        platform_preset=plan.platform_preset.value,
+        width=plan.width,
+        height=plan.height,
+        logo_mode=plan.logo_mode.value,
+        source=GenerationSourceEnum(source).value,
+        client_name=client_name,
+        client_version=client_version,
+    )
+    if reservation.outcome != generation_requests.RESERVED:
+        return _replay(reservation, brand_id, brand_name)
+
+    generation_id = reservation.generation_id
     client = get_service_client()
-    client.table("generations").insert(
-        {
-            "id": str(generation_id),
-            "brand_id": str(brand_id),
-            "prompt": prompt,
-            "provider": plan.provider.value,
-            "model": plan.model,
-            "platform_preset": plan.platform_preset.value,
-            "width": plan.width,
-            "height": plan.height,
-            "logo_mode": plan.logo_mode.value,
-            "status": "pending",
-        }
-    ).execute()
 
     logger.info(
-        "generate start generation_id=%s brand_id=%s provider=%s preset=%s logo_mode=%s",
-        generation_id, brand_id, plan.provider.value,
-        plan.platform_preset.value, plan.logo_mode.value,
+        "generate start generation_id=%s request_id=%s brand_id=%s source=%s provider=%s preset=%s logo_mode=%s",
+        generation_id, reservation.request_id, brand_id, GenerationSourceEnum(source).value,
+        plan.provider.value, plan.platform_preset.value, plan.logo_mode.value,
     )
 
     try:
@@ -464,6 +524,7 @@ async def generate(
                 "created_at": now_iso,
                 "completed_at": now_iso,
             }
+        _finish_request(reservation.request_id, "succeeded")
         logger.info(
             "generate success generation_id=%s brand_id=%s",
             generation_id, brand_id,
@@ -472,6 +533,7 @@ async def generate(
 
     except ProviderError as e:
         _mark_failed(generation_id, e.code, e.user_message)
+        _finish_request(reservation.request_id, "failed")
         logger.warning(
             "generate failed code=%s generation_id=%s brand_id=%s",
             e.code, generation_id, brand_id,
@@ -483,6 +545,7 @@ async def generate(
             generation_id, brand_id,
         )
         _mark_failed(generation_id, "INTERNAL_ERROR", "Internal error")
+        _finish_request(reservation.request_id, "failed")
         raise InternalError(
             "INTERNAL_ERROR",
             "Something went wrong. Please try again.",

@@ -6,6 +6,7 @@ row matches, writes return the affected rows, storage keeps bytes by path.
 """
 
 import sys
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -212,7 +213,86 @@ class FakeSupabase:
             secret_id = str(uuid4())
             self.secrets[secret_id] = params["secret"]
             return _Rpc(secret_id)
+        if name == "reserve_generation_request":
+            return _Rpc(self._reserve_generation_request(params))
         raise NotImplementedError(name)
+
+    def _reserve_generation_request(self, p):
+        """Mirrors supabase/migrations/00018_generation_requests.sql."""
+        requests = self.tables.setdefault("generation_requests", [])
+        cutoff = datetime.now(UTC) - timedelta(days=30)
+        requests[:] = [
+            r
+            for r in requests
+            if not (
+                r["user_id"] == p["p_user_id"]
+                and r["idempotency_key"] == p["p_idempotency_key"]
+                and r["finished_at"] is not None
+                and datetime.fromisoformat(r["finished_at"]) < cutoff
+            )
+        ]
+        existing = next(
+            (
+                r
+                for r in requests
+                if r["user_id"] == p["p_user_id"] and r["idempotency_key"] == p["p_idempotency_key"]
+            ),
+            None,
+        )
+        if existing is not None:
+            outcome = "replay" if existing["fingerprint"] == p["p_fingerprint"] else "conflict"
+            return [
+                {
+                    "outcome": outcome,
+                    "request_id": existing["id"],
+                    "generation_id": existing["generation_id"],
+                    "state": existing["state"],
+                }
+            ]
+        generation_id = str(uuid4())
+        request = {
+            "id": str(uuid4()),
+            "user_id": p["p_user_id"],
+            "idempotency_key": p["p_idempotency_key"],
+            "fingerprint": p["p_fingerprint"],
+            "brand_id": p["p_brand_id"],
+            "generation_id": generation_id,
+            "state": "pending",
+            "created_at": FIXED_TIMESTAMP,
+            "finished_at": None,
+        }
+        requests.append(request)
+        self.tables.setdefault("generations", []).append(
+            {
+                "id": generation_id,
+                "brand_id": p["p_brand_id"],
+                "prompt": p["p_prompt"],
+                "provider": p["p_provider"],
+                "model": p["p_model"],
+                "platform_preset": p["p_platform_preset"],
+                "width": p["p_width"],
+                "height": p["p_height"],
+                "logo_mode": p["p_logo_mode"],
+                "status": "pending",
+                "source": p["p_source"],
+                "client_name": p.get("p_client_name"),
+                "client_version": p.get("p_client_version"),
+                "provider_request_id": None,
+                "image_path": None,
+                "error_code": None,
+                "error_message": None,
+                "created_at": FIXED_TIMESTAMP,
+                "completed_at": None,
+            }
+        )
+        return [
+            {
+                "outcome": "reserved",
+                "request_id": request["id"],
+                "generation_id": generation_id,
+                "state": "pending",
+            }
+        ]
 
 
 def patch_everywhere(monkeypatch, name, value):
