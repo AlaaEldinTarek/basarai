@@ -195,13 +195,18 @@ def delete_brand(user_id: str, brand_id, confirm_name: str) -> None:
 
     gen_result = (
         client.table("generations")
-        .select("image_path")
+        .select("image_path, preview_path")
         .eq("brand_id", str(brand_id))
         .not_.is_("image_path", "null")
         .execute()
     )
+    generations_bucket = client.storage.from_(settings.GENERATIONS_BUCKET)
     for gen in gen_result.data or []:
         try:
+            generations_bucket.remove(
+                [p for p in (gen["image_path"], gen.get("preview_path")) if p]
+            )
+            # A not-yet-migrated public copy (see migrate_generations_to_private).
             bucket.remove([gen["image_path"]])
         except Exception as e:
             logger.warning(f"Failed to delete generation image {gen['image_path']}: {e}")

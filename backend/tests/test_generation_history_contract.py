@@ -13,10 +13,10 @@ from app.services.generations import (
     build_detail_response,
     build_history_item,
     build_prompt_excerpt,
-    build_public_image_url,
     decode_cursor,
     encode_cursor,
 )
+from tests.fake_supabase import FakeSupabase, patch_everywhere
 
 
 @pytest.mark.parametrize(
@@ -49,19 +49,15 @@ def test_prompt_excerpt_trims_trailing_whitespace_before_ellipsis():
     assert excerpt.endswith("…")
 
 
-@pytest.mark.parametrize(
-    ("image_path", "expected"),
-    [
-        ("brands/abc/generations/123.png", str),
-        (None, type(None)),
-        ("", type(None)),
-    ],
-)
-def test_public_image_url_from_path(image_path, expected):
-    result = build_public_image_url(image_path)
-    assert isinstance(result, expected)
-    if expected is str:
-        assert "brand-assets/brands/abc/generations/123.png" in result
+SAMPLE_IMAGE_PATH = "brands/aaa/generations/00000000-0000-0000-0000-000000000001.png"
+
+
+@pytest.fixture(autouse=True)
+def private_bucket(monkeypatch):
+    fake = FakeSupabase()
+    fake.bucket("brand-generations")[SAMPLE_IMAGE_PATH] = b"png"
+    patch_everywhere(monkeypatch, "get_service_client", lambda: fake)
+    return fake
 
 
 def test_cursor_round_trip_preserves_values():
@@ -113,8 +109,8 @@ def _sample_row(**overrides):
 
 
 def test_build_history_item_succeeded_has_image_no_error():
-    item = build_history_item(_sample_row())
-    assert item.image_url is not None
+    item = build_history_item(_sample_row(), "https://signed.example/img.png")
+    assert item.image_url == "https://signed.example/img.png"
     assert item.error_message is None
     assert len(item.prompt_excerpt) <= PROMPT_EXCERPT_LENGTH
 

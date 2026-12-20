@@ -51,7 +51,7 @@ export function HistoryCard({ item, brandId, search, onDelete }: HistoryCardProp
             {showImage ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img
-                src={item.image_url ?? undefined}
+                src={item.preview_url ?? item.image_url ?? undefined}
                 alt={item.prompt_excerpt}
                 className="h-full w-full object-cover"
                 onError={() => setImageUnavailable(true)}

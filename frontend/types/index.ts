@@ -161,7 +161,10 @@ export interface GenerationHistoryItem {
   height: number
   logo_mode: LogoMode
   status: GenerationHistoryStatus
+  /** Signed URL, valid for 24 hours. */
   image_url: string | null
+  /** Signed URL of a small JPEG preview, when one exists. */
+  preview_url: string | null
   error_message: string | null
   created_at: string
   completed_at: string | null

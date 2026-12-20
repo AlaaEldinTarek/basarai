@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -7,6 +8,8 @@ class Settings(BaseSettings):
     CLERK_ISSUER: str
     CLERK_AUTHORIZED_PARTIES: str
     STORAGE_BUCKET: str = "brand-assets"
+    GENERATIONS_BUCKET: str = "brand-generations"
+    SIGNED_URL_TTL_SECONDS: int = Field(default=86400, gt=0)
     ADMIN_EMAILS: str = ""
     HOST: str = "127.0.0.1"
     PORT: int = 8000

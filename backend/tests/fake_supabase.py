@@ -22,33 +22,90 @@ class FakeStorageError(StorageException):
         self.code = code
 
 
+class SimulatedCrash(BaseException):
+    """The process stopped mid-run (not an error the code could handle)."""
+
+
 class _Bucket:
-    def __init__(self, store: "FakeSupabase"):
+    """One storage bucket. Mirrors storage3's sync ``SyncBucket`` surface."""
+
+    def __init__(self, store: "FakeSupabase", name: str):
         self._store = store
+        self._name = name
+
+    @property
+    def _files(self) -> dict[str, bytes]:
+        self._store.count_storage_call()
+        return self._store.bucket(self._name)
 
     def upload(self, path, data, options=None):
         if self._store.storage_upload_error is not None:
             raise self._store.storage_upload_error
-        self._store.files[path] = data
+        for suffix, error in self._store.upload_errors_by_suffix.items():
+            if path.endswith(suffix):
+                raise error
+        upsert = str((options or {}).get("upsert", "false")).lower() == "true"
+        if path in self._files and not upsert:
+            raise FakeStorageError("The resource already exists", status=409, code="Duplicate")
+        self._files[path] = data
         return SimpleNamespace(path=path)
 
     def download(self, path):
-        return self._store.files[path]
+        if self._store.storage_download_error is not None:
+            raise self._store.storage_download_error
+        if path not in self._files:
+            raise FakeStorageError("Object not found", status=404, code="not_found")
+        return self._files[path]
+
+    def exists(self, path):
+        return path in self._files
 
     def remove(self, paths):
         if self._store.storage_remove_error is not None:
             raise self._store.storage_remove_error
+        removed = []
         for path in paths:
-            self._store.files.pop(path, None)
-        return []
+            if self._files.pop(path, None) is not None:
+                removed.append({"name": path})
+        return removed
+
+    def _signed_url(self, path, expires_in):
+        self._store.signed_urls.append((self._name, path, expires_in))
+        return (
+            f"{self._store.url}/storage/v1/object/sign/{self._name}/{path}"
+            f"?token=fake-token-expires-in-{expires_in}"
+        )
+
+    def create_signed_url(self, path, expires_in, options=None):
+        if path not in self._files:
+            raise FakeStorageError("Object not found", status=400, code="not_found")
+        url = self._signed_url(path, expires_in)
+        return {"signedURL": url, "signedUrl": url}
+
+    def create_signed_urls(self, paths, expires_in, options=None):
+        results = []
+        for path in paths:
+            if path in self._files:
+                url = self._signed_url(path, expires_in)
+                results.append({"error": None, "path": path, "signedURL": url, "signedUrl": url})
+            else:
+                results.append(
+                    {
+                        "error": "Either the object does not exist or you do not have access to it",
+                        "path": path,
+                        "signedURL": None,
+                        "signedUrl": None,
+                    }
+                )
+        return results
 
 
 class _Storage:
     def __init__(self, store: "FakeSupabase"):
         self._store = store
 
-    def from_(self, _bucket):
-        return _Bucket(self._store)
+    def from_(self, bucket):
+        return _Bucket(self._store, bucket)
 
 
 class _Not:
@@ -79,6 +136,10 @@ class _Query:
 
     def eq(self, column, value):
         self._filters.append(lambda r: r.get(column) == value)
+        return self
+
+    def gt(self, column, value):
+        self._filters.append(lambda r: r.get(column) is not None and r.get(column) > value)
         return self
 
     def in_(self, column, values):
@@ -182,13 +243,36 @@ class _Rpc:
 class FakeSupabase:
     def __init__(self):
         self.tables: dict[str, list[dict]] = {}
-        self.files: dict[str, bytes] = {}
+        self.url = "http://127.0.0.1:54321"
+        self.buckets: dict[str, dict[str, bytes]] = {}
+        self.signed_urls: list[tuple[str, str, int]] = []
+        self.storage_download_error: Exception | None = None
+        self.storage_calls_until_crash: int | None = None
+        # Fail only uploads whose path ends with a suffix, e.g. ".preview.jpg".
+        self.upload_errors_by_suffix: dict[str, Exception] = {}
         self.secrets: dict[str, str] = {}
         self.deleted_secrets: list[str] = []
         self.storage_remove_error: Exception | None = None
         self.storage_upload_error: Exception | None = None
         self.write_errors: dict[tuple[str, str], Exception] = {}
         self.storage = _Storage(self)
+
+    def count_storage_call(self) -> None:
+        """Simulate the process dying: raise once the call budget is spent."""
+        if self.storage_calls_until_crash is None:
+            return
+        if self.storage_calls_until_crash <= 0:
+            raise SimulatedCrash("process killed")
+        self.storage_calls_until_crash -= 1
+
+    def bucket(self, name: str) -> dict[str, bytes]:
+        """The stored objects of one bucket, by path."""
+        return self.buckets.setdefault(name, {})
+
+    @property
+    def files(self) -> dict[str, bytes]:
+        """Objects in the public ``brand-assets`` bucket (logos)."""
+        return self.bucket("brand-assets")
 
     def with_defaults(self, table, row):
         row.setdefault("id", str(uuid4()))
