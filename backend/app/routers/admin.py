@@ -22,7 +22,9 @@ router = APIRouter(
 def _error_response(status_code: int, code: str, message: str) -> HTTPException:
     return HTTPException(
         status_code=status_code,
-        detail={"error": {"code": code, "message": message, "request_id": str(uuid4())}},
+        detail={
+            "error": {"code": code, "message": message, "request_id": str(uuid4())}
+        },
     )
 
 
@@ -47,6 +49,12 @@ def _brands_range(page: int, per_page: int) -> tuple[int, int]:
 
 def _to_stats_response(row: dict) -> AdminStatsResponse:
     return AdminStatsResponse(
+        generations_by_source={
+            key: row.get("source_" + key, 0) for key in ("web", "mcp", "api", "unknown")
+        },
+        active_connections=row.get("active_connections", 0),
+        failed_agent_generations=row.get("failed_agent_generations", 0),
+        uncertain_outcomes=row.get("uncertain_outcomes", 0),
         total_accounts=row["total_accounts"],
         total_brands=row["total_brands"],
         total_generations=row["total_generations"],

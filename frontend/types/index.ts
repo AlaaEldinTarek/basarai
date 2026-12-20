@@ -202,6 +202,10 @@ export interface AdminStats {
   generations_last_30d: number
   brand_kits_complete: number
   active_provider_keys: number
+  generations_by_source: Record<'web' | 'mcp' | 'api' | 'unknown', number>
+  active_connections: number
+  failed_agent_generations: number
+  uncertain_outcomes: number
 }
 
 export interface AdminBrandListItem {

@@ -31,6 +31,21 @@ export function ConnectedAgents() {
     return () => controller.abort()
   }, [])
 
+  async function toggleSpending(agent: Agent) {
+    const enabled = !agent.spending_approved
+    if (enabled && !window.confirm('Allow this client on all devices to charge your OpenAI or Google accounts for brands with Agent Access?')) return
+    setPending(agent.id)
+    setError('')
+    try {
+      await apiRequest(endpoint + '/' + agent.id + '/spending?enabled=' + enabled, { method: 'PUT' })
+      setAgents(current => current?.map(row => row.id === agent.id ? { ...row, spending_approved: enabled } : row) ?? [])
+    } catch {
+      setError('Could not update spending. Check that generation is enabled and the agent has read and write access.')
+    } finally {
+      setPending('')
+    }
+  }
+
   async function disconnect(agent: Agent) {
     if (!window.confirm('Disconnect this agent on all devices? Access cannot be restored by signing in again. Already submitted images may still incur charges.')) return
     setPending(agent.id)
@@ -61,6 +76,11 @@ export function ConnectedAgents() {
           <p>Last granted permissions · {agent.scopes.join(', ')}</p>
           <p>First used · {new Date(agent.first_used_at).toLocaleString()}</p>
           <p>Last used · {new Date(agent.last_used_at).toLocaleString()}</p>
+          {(agent.spending_approved || (agent.scopes.includes('generations:write') && agent.scopes.includes('generations:read'))) && (
+            <Button className="mr-2" disabled={!!pending} onClick={() => toggleSpending(agent)}>
+              {agent.spending_approved ? 'Disable spending' : 'Allow paid generation'}
+            </Button>
+          )}
           <Button variant="outline" disabled={!!pending} onClick={() => disconnect(agent)}>
             {pending === agent.id ? 'Disconnecting…' : 'Disconnect'}
           </Button>

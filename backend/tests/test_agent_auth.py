@@ -6,9 +6,53 @@ import pytest
 from pydantic import SecretStr
 
 from app.config import settings
-from app.core.auth import User, get_current_user
+from app.core.auth import User, get_current_admin_user, get_current_user
 from app.services import connections
 from tests.fake_supabase import FakeSupabase, patch_everywhere
+
+
+def test_admin_metrics(client, monkeypatch):
+    fake = FakeSupabase()
+    patch_everywhere(monkeypatch, "get_service_client", lambda: fake)
+    values = dict.fromkeys(
+        [
+            "total_accounts",
+            "total_brands",
+            "total_generations",
+            "generations_pending",
+            "generations_processing",
+            "generations_succeeded",
+            "generations_failed",
+            "generations_openai",
+            "generations_gemini",
+            "generations_last_7d",
+            "generations_last_30d",
+            "brand_kits_complete",
+            "active_provider_keys",
+        ],
+        0,
+    )
+    fake.tables["admin_stats"] = [
+        values
+        | {
+            "source_mcp": 4,
+            "active_connections": 2,
+            "failed_agent_generations": 1,
+            "uncertain_outcomes": 1,
+        }
+    ]
+    assert client.get("/admin/stats").status_code == 401
+    monkeypatch.setitem(
+        client.app.dependency_overrides,
+        get_current_admin_user,
+        lambda: User(id="one", email="a@example.com"),
+    )
+    result = client.get("/admin/stats").json()
+    assert (
+        result["generations_by_source"]["mcp"] == 4
+        and result["active_connections"] == 2
+    )
+    assert result["failed_agent_generations"] == result["uncertain_outcomes"] == 1
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     MCP_ENABLED: bool = False
+    MCP_GENERATION_ENABLED: bool = False
+    MCP_GENERATION_WAIT_SECONDS: int = Field(default=40, ge=0, le=120)
+    AGENT_MAX_CONCURRENT_GENERATIONS: int = Field(default=2, gt=0)
+    AGENT_MAX_GENERATIONS_PER_HOUR: int = Field(default=20, gt=0)
+    AGENT_MAX_GENERATIONS_PER_DAY: int = Field(default=100, gt=0)
     MCP_RESOURCE_URL: str = ""
     CLERK_SECRET_KEY: SecretStr | None = None
 

@@ -4,7 +4,7 @@ import base64
 import logging
 
 from app.models.generation import LogoModeEnum, ProviderEnum
-from app.services import brands, generations, kit
+from app.services import agent_jobs, brands, generations, kit
 from app.services.errors import ValidationError
 from app.services.presets import PLATFORM_PRESETS, PRESET_TO_ASPECT_RATIO
 
@@ -19,7 +19,7 @@ def brand(user, brand_id):
     }
 
 
-def options(user, brand_id):
+def options(user, brand_id, connection):
     owned = brands.get_owned_brand(user, brand_id, for_agent=True)
     providers = []
     for provider in ProviderEnum:
@@ -44,9 +44,12 @@ def options(user, brand_id):
             reason = e.code
         modes.append({"id": mode.value, "available": reason is None, "reason": reason})
     reasons = [] if providers else ["NO_ACTIVE_KEY"]
-    # Until paid dispatch is installed it is never available via this endpoint.
-    reasons.append("GENERATION_DISABLED")
+    reasons.extend(agent_jobs.blockers(connection))
+    usage = agent_jobs.allowance(user)
+    if usage["retry_after_seconds"]:
+        reasons.append("RATE_LIMITED")
     return {
+        "allowance": usage,
         "providers": providers,
         "logo_modes": modes,
         "platform_presets": [
@@ -70,8 +73,7 @@ def history(user, brand_id, include_preview, **filters):
 
 
 def detail(user, brand_id, generation_id, include_preview):
-    result = generations.get_generation(user, brand_id, generation_id, for_agent=True)
-    return result.model_dump(mode="json", exclude={"preview_url"})
+    return agent_jobs.poll(user, brand_id, generation_id)
 
 
 def previews(brand_id, body):
@@ -89,7 +91,9 @@ def previews(brand_id, body):
                 generations._generations_bucket().download(path)
             ).decode("ascii")
         except Exception:
-            logging.getLogger(__name__).warning("Preview unavailable for %s", item["id"])
+            logging.getLogger(__name__).warning(
+                "Preview unavailable for %s", item["id"]
+            )
             continue
         if len(data) > remaining:
             continue

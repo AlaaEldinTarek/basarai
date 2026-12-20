@@ -16,8 +16,14 @@ B = str(uuid4())
 
 @pytest.fixture
 def transport(monkeypatch):
+    monkeypatch.setattr(settings, "MCP_GENERATION_ENABLED", True)
     monkeypatch.setattr(settings, "MCP_ENABLED", True)
     monkeypatch.setattr(settings, "MCP_RESOURCE_URL", URL)
+    monkeypatch.setattr(
+        agent_server.agent_jobs,
+        "allowance",
+        lambda user: {"retry_after_seconds": 0, "running": 0},
+    )
     fake = FakeSupabase()
     fake.tables["brands"] = [
         {
@@ -46,7 +52,7 @@ def transport(monkeypatch):
         lambda data: (
             None
             if data["scopes"] == ["revoked"]
-            else {"id": "test","user_id": data["subject"], "scopes": data["scopes"]}
+            else {"id": "test", "user_id": data["subject"], "scopes": data["scopes"]}
         ),
     )
     app = FastAPI(lifespan=lifespan)
@@ -74,6 +80,53 @@ def call(client, name="list_brands", scope="brands:read", **args):
 def test_default_off(client):
     assert client.post("/mcp").status_code == 404
     assert client.get("/.well-known/oauth-protected-resource").status_code == 404
+
+
+def test_paid_auth_and_poll(transport, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="app.agent_server")
+    c, _ = transport
+    inputs = {
+        "brand_id": B,
+        "prompt": "Coffee",
+        "idempotency_key": "intent",
+        "provider": "gemini",
+        "platform_preset": "instagram_post",
+    }
+    assert call(c, "generate_image", "generations:write", **inputs).status_code == 403
+    both = "generations:read,generations:write"
+    assert (
+        call(c, "generate_image", both, **inputs).json()["result"]["structuredContent"][
+            "code"
+        ]
+        == "SPENDING_NOT_APPROVED"
+    )
+    monkeypatch.setattr(settings, "MCP_GENERATION_WAIT_SECONDS", 0)
+    gid = str(uuid4())
+    monkeypatch.setattr(agent_server.agent_jobs, "reserve", lambda *a: (gid, True))
+    monkeypatch.setattr(
+        agent_server.agent_jobs, "poll", lambda *a: {"id": gid, "status": "processing"}
+    )
+    assert call(c, "generate_image", both, **inputs).json()["result"][
+        "structuredContent"
+    ]["idempotency_replay"]
+    logs = [r.getMessage() for r in caplog.records if r.name == "app.agent_server"]
+    assert (
+        "idempotency_replay" in logs[-1]
+        and "Coffee" not in str(logs)
+        and "intent" not in str(logs)
+    )
+    monkeypatch.setattr(
+        agent_server.agent_jobs,
+        "poll",
+        lambda *a: {
+            "id": gid,
+            "status": "failed",
+            "error_code": "PROVIDER_OUTCOME_UNKNOWN",
+        },
+    )
+    assert call(c, "get_generation", both, brand_id=B, generation_id=gid).json()[
+        "result"
+    ]["structuredContent"]["requires_user_confirmation"]
 
 
 def test_auth_and_brands(transport):

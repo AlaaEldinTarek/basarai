@@ -1,8 +1,10 @@
 """Stateless Streamable HTTP transport. Request identity never spans calls."""
 
 import json
+import logging
+from time import monotonic
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import FastAPI
 from fastapi.encoders import jsonable_encoder
@@ -15,11 +17,13 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from app.config import settings
-from app.services import agent_reads, brands, connections
+from app.models.generation import LogoModeEnum, PlatformPresetEnum, ProviderEnum
+from app.services import agent_jobs, agent_reads, brands, connections
 from app.services.errors import NotFoundError, ServiceError
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 PERMISSIONS = {
+    "generate_image": "generations:write",
     "list_brands": "brands:read",
     "get_brand": "brands:read",
     "list_generation_options": "brands:read",
@@ -28,8 +32,8 @@ PERMISSIONS = {
 }
 
 
-def failure(code, message, retryable=False):
-    body = {"code": code, "message": message, "retryable": retryable}
+def failure(code, message, retryable=False, **extra):
+    body = {"code": code, "message": message, "retryable": retryable, **extra}
     return CallToolResult(
         isError=True,
         structuredContent=body,
@@ -38,12 +42,56 @@ def failure(code, message, retryable=False):
 
 
 async def invoke(ctx, name, handler, **kwargs):
+    started = monotonic()
+    conn = ctx.request_context.request.state.agent
+    result = await execute_tool(ctx, name, handler, **kwargs)
+    data = result.structuredContent or {}
+    logging.getLogger(__name__).info(
+        json.dumps(
+            {
+                "event": "mcp.tool_call",
+                "request_id": str(uuid4()),
+                "tool": name,
+                "connection_id": conn["id"],
+                "user_id": conn["user_id"],
+                "client_name": conn.get("client_name"),
+                "brand_id": str(kwargs["brand_id"]) if "brand_id" in kwargs else None,
+                "generation_id": data.get("generation_id") or data.get("id"),
+                "source": "mcp",
+                "idempotency_replay": data.get("idempotency_replay", False),
+                "outcome": data.get("code") or data.get("status") or "ok",
+                "latency_ms": round((monotonic() - started) * 1000),
+            }
+        )
+    )
+    return result
+
+
+async def execute_tool(ctx, name, handler, **kwargs):
     conn = ctx.request_context.request.state.agent
     if PERMISSIONS[name] not in conn["scopes"]:
         return failure("INSUFFICIENT_SCOPE", "Permission required")
     try:
-        data = await run_in_threadpool(handler, conn["user_id"], **kwargs)
+        if name == "generate_image":
+            data = await handler(conn, **kwargs)
+        else:
+            data = await run_in_threadpool(handler, conn["user_id"], **kwargs)
         body = jsonable_encoder(data)
+        if body.get("error_code") == "PROVIDER_OUTCOME_UNKNOWN":
+            return failure(
+                "PROVIDER_OUTCOME_UNKNOWN",
+                "Your provider may have charged you. Ask before starting a new paid attempt.",
+                requires_user_confirmation=True,
+                provider_request_id=body.get("provider_request_id"),
+                generation_id=body["id"],
+                idempotency_replay=body.get("idempotency_replay", False),
+            )
+        if name == "generate_image" and body.get("status") == "failed":
+            return failure(
+                body.get("error_code") or "GENERATION_FAILED",
+                "Generation failed.",
+                generation_id=body["id"],
+            )
         content = [TextContent(type="text", text=json.dumps(body, ensure_ascii=False))]
         if kwargs.get("include_preview"):
             images = await run_in_threadpool(
@@ -59,6 +107,10 @@ async def invoke(ctx, name, handler, **kwargs):
         return CallToolResult(structuredContent=body, content=content)
     except NotFoundError:
         return failure("NOT_FOUND", "Not found")
+    except agent_jobs.RateLimited as e:
+        return failure(
+            e.code, e.message, True, retry_after_seconds=e.retry_after_seconds
+        )
     except ServiceError as e:
         return failure(e.code, e.message, e.status_code >= 500)
     except (ValueError, TypeError):
@@ -86,7 +138,11 @@ def register(server):
     async def list_generation_options(ctx: Context, brand_id: UUID) -> CallToolResult:
         """Discover providers, platform presets, logo modes and generation availability."""
         return await invoke(
-            ctx, "list_generation_options", agent_reads.options, brand_id=brand_id
+            ctx,
+            "list_generation_options",
+            agent_reads.options,
+            brand_id=brand_id,
+            connection=ctx.request_context.request.state.agent,
         )
 
     @server.tool(annotations=READ)
@@ -127,6 +183,40 @@ def register(server):
             generation_id=generation_id,
             include_preview=include_preview,
         )
+
+    if settings.MCP_GENERATION_ENABLED:
+
+        @server.tool(
+            annotations=ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=True,
+            )
+        )
+        async def generate_image(
+            ctx: Context,
+            brand_id: UUID,
+            idempotency_key: str,
+            prompt: str,
+            provider: ProviderEnum,
+            platform_preset: PlatformPresetEnum,
+            logo_mode: LogoModeEnum = LogoModeEnum.none,
+            include_preview: bool = True,
+        ) -> CallToolResult:
+            """May charge your OpenAI or Google account. Reuse the same key on retry. Keys persist for 30 days after completion. Ask before retrying an uncertain charge."""
+            return await invoke(
+                ctx,
+                "generate_image",
+                agent_jobs.enqueue,
+                brand_id=brand_id,
+                idempotency_key=idempotency_key,
+                prompt=prompt,
+                provider=provider,
+                platform_preset=platform_preset,
+                logo_mode=logo_mode,
+                include_preview=include_preview,
+            )
 
 
 class Endpoint:
@@ -188,6 +278,13 @@ class Endpoint:
                 required = PERMISSIONS.get(name) if isinstance(name, str) else None
                 if required and required not in conn["scopes"]:
                     return await reject(403, "insufficient_scope", required)
+                if (
+                    name == "generate_image"
+                    and "generations:read" not in conn["scopes"]
+                ):
+                    return await reject(
+                        403, "insufficient_scope", "generations:read generations:write"
+                    )
             sent = False
 
             async def replay():
