@@ -1,0 +1,97 @@
+"""Build agent-facing responses from the same services used by the web app."""
+
+import base64
+import logging
+
+from app.models.generation import LogoModeEnum, ProviderEnum
+from app.services import brands, generations, kit
+from app.services.errors import ValidationError
+from app.services.presets import PLATFORM_PRESETS, PRESET_TO_ASPECT_RATIO
+
+MAX_PREVIEWS = 4
+MAX_ENCODED_BYTES = 1024 * 1024
+
+
+def brand(user, brand_id):
+    return {
+        "brand": brands.get_brand(user, brand_id, for_agent=True),
+        "kit": kit.get_kit(user, brand_id, for_agent=True),
+    }
+
+
+def options(user, brand_id):
+    owned = brands.get_owned_brand(user, brand_id, for_agent=True)
+    providers = []
+    for provider in ProviderEnum:
+        try:
+            plan = generations.validate_generation_request(
+                owned,
+                provider=provider,
+                platform_preset="instagram_post",
+                logo_mode="none",
+            )
+        except ValidationError as e:
+            if e.code != "NO_ACTIVE_KEY":
+                raise
+        else:
+            providers.append({"id": provider.value, "model": plan.model})
+    modes = []
+    for mode in LogoModeEnum:
+        reason = None
+        try:
+            generations.validate_logo_mode(owned, mode)
+        except ValidationError as e:
+            reason = e.code
+        modes.append({"id": mode.value, "available": reason is None, "reason": reason})
+    reasons = [] if providers else ["NO_ACTIVE_KEY"]
+    # Until paid dispatch is installed it is never available via this endpoint.
+    reasons.append("GENERATION_DISABLED")
+    return {
+        "providers": providers,
+        "logo_modes": modes,
+        "platform_presets": [
+            {
+                "id": key,
+                "width": w,
+                "height": h,
+                "label": label,
+                "aspect_ratio": PRESET_TO_ASPECT_RATIO[key],
+            }
+            for key, (w, h, label) in PLATFORM_PRESETS.items()
+        ],
+        "can_generate": not reasons,
+        "blocking_reasons": reasons,
+    }
+
+
+def history(user, brand_id, include_preview, **filters):
+    page = generations.list_history(user, brand_id, for_agent=True, **filters)
+    return page.model_dump(mode="json", exclude={"items": {"__all__": {"preview_url"}}})
+
+
+def detail(user, brand_id, generation_id, include_preview):
+    result = generations.get_generation(user, brand_id, generation_id, for_agent=True)
+    return result.model_dump(mode="json", exclude={"preview_url"})
+
+
+def previews(brand_id, body):
+    # IDs are drawn only from the authorized result. Never fetch caller-supplied URLs.
+    remaining = MAX_ENCODED_BYTES
+    for item in body.get("items", [body])[:MAX_PREVIEWS]:
+        if not item.get("image_url"):
+            continue
+        try:
+            row = generations._find_generation(brand_id, item["id"])
+            path = generations.ensure_preview(row)
+            if not path:
+                continue
+            data = base64.b64encode(
+                generations._generations_bucket().download(path)
+            ).decode("ascii")
+        except Exception:
+            logging.getLogger(__name__).warning("Preview unavailable for %s", item["id"])
+            continue
+        if len(data) > remaining:
+            continue
+        remaining -= len(data)
+        yield item["id"], data

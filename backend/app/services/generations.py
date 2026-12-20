@@ -112,6 +112,14 @@ def get_active_key(brand_id, provider: str) -> dict | None:
     return result.data
 
 
+def validate_logo_mode(brand: dict, logo_mode: LogoModeEnum) -> None:
+    if logo_mode in _LOGO_MODES_NEEDING_LOGO and not brand.get("logo_path"):
+        raise ValidationError(
+            "LOGO_REQUIRED",
+            "This logo mode requires an uploaded brand logo. Please upload a logo on the Settings page.",
+        )
+
+
 def validate_generation_request(
     brand: dict, *, provider, platform_preset, logo_mode
 ) -> GenerationPlan:
@@ -125,11 +133,7 @@ def validate_generation_request(
     logo_mode = _enum_value(LogoModeEnum, logo_mode, "logo mode")
     brand_has_logo = bool(brand.get("logo_path"))
 
-    if logo_mode in _LOGO_MODES_NEEDING_LOGO and not brand_has_logo:
-        raise ValidationError(
-            "LOGO_REQUIRED",
-            "This logo mode requires an uploaded brand logo. Please upload a logo on the Settings page.",
-        )
+    validate_logo_mode(brand, logo_mode)
 
     width, height, _label = PLATFORM_PRESETS[platform_preset.value]
 

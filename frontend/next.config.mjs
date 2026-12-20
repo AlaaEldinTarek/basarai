@@ -27,6 +27,9 @@ const nextConfig = {
       beforeFiles: [],
       afterFiles: [],
       fallback: [
+        ...['/mcp', '/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp'].map(source => ({
+          source, destination: 'http://127.0.0.1:8000' + source,
+        })),
         {
           // Build-time destination. Standalone does not re-read next.config at
           // start, so this must match the container default BACKEND_PORT (8000).

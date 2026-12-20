@@ -143,6 +143,17 @@ class _Query:
         self._filters.append(lambda r: r.get(column) is not None and r.get(column) > value)
         return self
 
+    def or_(self, expression):
+        # Keyset pagination used by list_history.
+        timestamp, _, last_id = expression.removeprefix("created_at.lt.").split(",")
+        last_id = last_id.removeprefix("id.lt.").removesuffix(")")
+        self._filters.append(lambda r: (r["created_at"], r["id"]) < (timestamp, last_id))
+        return self
+
+    def is_(self, column, value):
+        assert value == "null"
+        return self.eq(column, None)
+
     def in_(self, column, values):
         values = list(values)
         self._filters.append(lambda r: r.get(column) in values)

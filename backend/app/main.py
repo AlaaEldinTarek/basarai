@@ -6,6 +6,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app import agent_server
 from app.config import settings
 from app.routers import admin, brands, generations, health, keys, kit, me
 from app.services.errors import ServiceError
@@ -13,7 +14,11 @@ from app.services.errors import ServiceError
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    yield
+    if hasattr(_app.state, "mcp"):
+        async with _app.state.mcp.session_manager.run():
+            yield
+    else:
+        yield
 
 
 app = FastAPI(
@@ -38,6 +43,8 @@ app.include_router(brands.router)
 app.include_router(keys.router)
 app.include_router(kit.router)
 app.include_router(generations.router)
+
+agent_server.install(app)
 
 
 @app.exception_handler(HTTPException)
