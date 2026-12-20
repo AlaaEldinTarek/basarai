@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, File, UploadFile, status
 
 from app.core.auth import User, get_current_user
 from app.models.brand import (
+    AgentAccess,
     BrandListItem,
     BrandResponse,
     CreateBrandRequest,
@@ -40,6 +41,25 @@ async def update_brand(
     current_user: User = Depends(get_current_user),
 ):
     return brand_service.rename_brand(current_user.id, brand_id, body.name)
+
+
+@router.get("/{brand_id}/agent-access", response_model=AgentAccess)
+async def get_agent_access(brand_id: UUID, current_user: User = Depends(get_current_user)):
+    return AgentAccess(
+        agent_access_enabled=brand_service.get_agent_access(current_user.id, brand_id)
+    )
+
+
+@router.put("/{brand_id}/agent-access", response_model=AgentAccess)
+async def set_agent_access(
+    brand_id: UUID,
+    body: AgentAccess,
+    current_user: User = Depends(get_current_user),
+):
+    enabled = brand_service.set_agent_access(
+        current_user.id, brand_id, enabled=body.agent_access_enabled
+    )
+    return AgentAccess(agent_access_enabled=enabled)
 
 
 @router.delete("/{brand_id}", status_code=status.HTTP_204_NO_CONTENT)
