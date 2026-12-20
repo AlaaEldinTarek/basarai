@@ -1,6 +1,6 @@
 # basarai Development Guidelines
 
-Auto-generated from all feature plans. Last updated: 2026-02-08
+See [GLOSSARY.md](GLOSSARY.md) for domain terms and [docs/adr/](docs/adr/) for architectural decisions.
 
 ## Active Technologies
 - Dockerfile, Bash (entrypoint); modifies Python 3.13 backend + TypeScript/Next.js 14 frontend configs + Docker (multi-stage build), tini (PID 1 init), Node.js 20, Python 3.13, uvicorn (002-dockerization)
@@ -50,10 +50,8 @@ Python 3.13 (backend), TypeScript 5.x (frontend): Follow standard conventions
 
 ## Workflow
 
-- Feature specs live in `specs/<feature-id>/` (e.g., `specs/001-foundation/spec.md`)
-- Use speckit slash commands (`/speckit.specify`, `/speckit.plan`, `/speckit.tasks`, `/speckit.implement`) for the full feature lifecycle
+- Track feature work in GitHub Issues. Existing plans under `specs/` are historical references.
 - Feature branches follow `NNN-feature-name` convention (e.g., `002-dockerization`)
-- Always run `/speckit.analyze` after generating tasks to check cross-artifact consistency
 
 ## Supabase
 
