@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query
 
 from app.core.auth import User, get_current_user
 from app.models.generation import (
@@ -8,6 +8,7 @@ from app.models.generation import (
     GenerationDetailResponse,
     GenerationHistoryPage,
     GenerationResponse,
+    GenerationSourceEnum,
 )
 from app.services import generations as generation_service
 
@@ -19,6 +20,7 @@ async def generate_image(
     brand_id: UUID,
     body: GenerateRequest,
     current_user: User = Depends(get_current_user),
+    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
 ) -> GenerationResponse:
     return await generation_service.generate(
         current_user.id,
@@ -27,6 +29,8 @@ async def generate_image(
         provider=body.provider,
         platform_preset=body.platform_preset,
         logo_mode=body.logo_mode,
+        idempotency_key=idempotency_key,
+        source=GenerationSourceEnum.web,
     )
 
 

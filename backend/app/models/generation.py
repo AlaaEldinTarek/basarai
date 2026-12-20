@@ -24,6 +24,15 @@ class GenerationStatusEnum(str, Enum):
     failed = "failed"
 
 
+class GenerationSourceEnum(str, Enum):
+    """Where a Generation was requested from; set by the server, never the caller."""
+
+    web = "web"
+    mcp = "mcp"
+    api = "api"
+    unknown = "unknown"
+
+
 class PlatformPresetEnum(str, Enum):
     instagram_post = "instagram_post"
     instagram_story = "instagram_story"
