@@ -232,6 +232,7 @@ keys.json
 secrets.json
 credentials.json
 .claude/settings.local.json
+.claude/launch.json
 .opencode/
 .agents/
 .specs/
