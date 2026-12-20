@@ -6,6 +6,7 @@ import { useParams, useRouter } from 'next/navigation'
 import { useBrand } from '@/hooks/use-brand'
 import { useBrands } from '@/hooks/use-brands'
 import { apiRequest } from '@/lib/api'
+import { AgentAccessCard } from '@/components/brand/agent-access-card'
 import { DeleteBrandDialog } from '@/components/brand/delete-brand-dialog'
 import { BrandDot } from '@/components/brand/brand-dot'
 import { Button } from '@/components/ui/button'
@@ -183,6 +184,8 @@ export default function BrandSettingsPage() {
           {logoError && <p className="mt-2 text-[13px] text-destructive">{logoError}</p>}
         </CardContent>
       </Card>
+
+      <AgentAccessCard brandId={brandId} />
 
       <Card className="border-[color-mix(in_srgb,hsl(var(--destructive))_35%,hsl(var(--border)))]">
         <CardHeader>
