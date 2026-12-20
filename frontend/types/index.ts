@@ -50,6 +50,10 @@ export interface LogoUploadResponse {
   logo_url: string
 }
 
+export interface AgentAccess {
+  agent_access_enabled: boolean
+}
+
 export interface ProviderKey {
   id: string
   provider: 'openai' | 'gemini'
@@ -157,7 +161,10 @@ export interface GenerationHistoryItem {
   height: number
   logo_mode: LogoMode
   status: GenerationHistoryStatus
+  /** Signed URL, valid for 24 hours. */
   image_url: string | null
+  /** Signed URL of a small JPEG preview, when one exists. */
+  preview_url: string | null
   error_message: string | null
   created_at: string
   completed_at: string | null

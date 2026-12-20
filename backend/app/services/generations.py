@@ -41,6 +41,7 @@ from app.services.presets import (
     PRESET_TO_ASPECT_RATIO,
     build_download_filename,
 )
+from app.services.preview import make_preview, preview_path_for
 from app.services.prompt_composer import (
     BrandContext,
     build_platform_context,
@@ -155,13 +156,85 @@ def validate_generation_request(
 # --- response building ------------------------------------------------------
 
 
-def build_public_image_url(image_path: str | None) -> str | None:
+def _generations_bucket():
+    return get_service_client().storage.from_(settings.GENERATIONS_BUCKET)
+
+
+def sign_image_url(image_path: str | None) -> str | None:
+    """A time-limited URL for an object in the private generations bucket.
+
+    Callers must have checked access to the owning brand first. A missing
+    object yields None rather than failing the whole response.
+    """
     if not image_path:
         return None
-    return (
-        f"{settings.SUPABASE_URL}/storage/v1/object/public/"
-        f"{settings.STORAGE_BUCKET}/{image_path}"
-    )
+    try:
+        signed = _generations_bucket().create_signed_url(
+            image_path, settings.SIGNED_URL_TTL_SECONDS
+        )
+    except StorageException as exc:
+        logger.warning("signed url failed path=%s error=%s", image_path, exc)
+        return None
+    return signed.get("signedURL")
+
+
+def sign_image_urls(image_paths: list[str]) -> dict[str, str]:
+    """Signed URLs for many private objects in one call, keyed by path."""
+    if not image_paths:
+        return {}
+    try:
+        results = _generations_bucket().create_signed_urls(
+            image_paths, settings.SIGNED_URL_TTL_SECONDS
+        )
+    except StorageException as exc:
+        logger.warning("batch signed urls failed count=%d error=%s", len(image_paths), exc)
+        return {}
+    return {r["path"]: r["signedURL"] for r in results if r.get("signedURL")}
+
+
+def store_preview(generation_id, image_path: str, image_bytes: bytes) -> str | None:
+    """Create and store a Generation's preview; record its path on the row.
+
+    Best effort: any failure is logged and yields None, so a preview problem
+    never fails a Generation that already succeeded.
+    """
+    preview_path = preview_path_for(image_path)
+    try:
+        preview = make_preview(image_bytes)
+        _generations_bucket().upload(
+            preview_path,
+            preview,
+            {"content-type": "image/jpeg", "upsert": "true"},
+        )
+        get_service_client().table("generations").update(
+            {"preview_path": preview_path}
+        ).eq("id", str(generation_id)).execute()
+    except Exception as exc:
+        logger.warning(
+            "preview failed generation_id=%s error=%s", generation_id, exc
+        )
+        return None
+    return preview_path
+
+
+def ensure_preview(row: dict) -> str | None:
+    """The row's preview path, creating the preview first for older Generations."""
+    if row.get("preview_path"):
+        return row["preview_path"]
+    image_path = row.get("image_path")
+    if not image_path:
+        return None
+    try:
+        original = _generations_bucket().download(image_path)
+    except Exception as exc:
+        logger.warning(
+            "lazy preview download failed generation_id=%s error=%s", row.get("id"), exc
+        )
+        return None
+    preview_path = store_preview(row["id"], image_path, original)
+    if preview_path:
+        row["preview_path"] = preview_path
+    return preview_path
 
 
 def build_prompt_excerpt(prompt: str) -> str:
@@ -184,7 +257,7 @@ def _download_filename(image_url: str | None, row: dict, brand_name: str) -> str
 
 
 def build_generation_response(row: dict, brand_name: str) -> GenerationResponse:
-    image_url = build_public_image_url(row.get("image_path"))
+    image_url = sign_image_url(row.get("image_path"))
     return GenerationResponse(
         id=row["id"],
         prompt=row["prompt"],
@@ -204,7 +277,9 @@ def build_generation_response(row: dict, brand_name: str) -> GenerationResponse:
     )
 
 
-def build_history_item(row: dict) -> GenerationHistoryItem:
+def build_history_item(
+    row: dict, image_url: str | None = None, preview_url: str | None = None
+) -> GenerationHistoryItem:
     error_message = row.get("error_message") if row.get("status") == "failed" else None
     return GenerationHistoryItem(
         id=row["id"],
@@ -216,7 +291,8 @@ def build_history_item(row: dict) -> GenerationHistoryItem:
         height=row["height"],
         logo_mode=row["logo_mode"],
         status=row["status"],
-        image_url=build_public_image_url(row.get("image_path")),
+        image_url=image_url,
+        preview_url=preview_url,
         error_message=error_message,
         created_at=row["created_at"],
         completed_at=row.get("completed_at"),
@@ -224,7 +300,7 @@ def build_history_item(row: dict) -> GenerationHistoryItem:
 
 
 def build_detail_response(row: dict, brand_name: str) -> GenerationDetailResponse:
-    image_url = build_public_image_url(row.get("image_path"))
+    image_url = sign_image_url(row.get("image_path"))
     return GenerationDetailResponse(
         id=row["id"],
         prompt=row["prompt"],
@@ -237,6 +313,7 @@ def build_detail_response(row: dict, brand_name: str) -> GenerationDetailRespons
         status=row["status"],
         provider_request_id=row.get("provider_request_id"),
         image_url=image_url,
+        preview_url=sign_image_url(row.get("preview_path")),
         download_filename=_download_filename(image_url, row, brand_name),
         error_code=row.get("error_code"),
         error_message=row.get("error_message"),
@@ -450,13 +527,12 @@ async def generate(
         result = await _call_provider(plan, api_key, full_prompt, generation_id)
 
         image_bytes = resize_to_preset(result.image_bytes, plan.width, plan.height)
-        bucket = client.storage.from_(settings.STORAGE_BUCKET)
-
         if plan.logo_mode in _LOGO_MODES_NEEDING_LOGO and plan.brand_has_logo:
-            image_bytes = apply_watermark(image_bytes, bucket.download(brand["logo_path"]))
+            logo = client.storage.from_(settings.STORAGE_BUCKET).download(brand["logo_path"])
+            image_bytes = apply_watermark(image_bytes, logo)
 
         image_path = f"brands/{brand_id}/generations/{generation_id}.png"
-        bucket.upload(
+        client.storage.from_(settings.GENERATIONS_BUCKET).upload(
             image_path,
             image_bytes,
             {"content-type": "image/png", "upsert": "false"},
@@ -476,6 +552,8 @@ async def generate(
             .eq("id", str(generation_id))
             .execute()
         )
+
+        store_preview(generation_id, image_path, image_bytes)
 
         try:
             client.table("provider_keys").update({"last_used_at": now_iso}).eq(
@@ -587,9 +665,10 @@ def list_history(
     provider: str | None = None,
     status: str | None = None,
     cursor: str | None = None,
+    for_agent: bool = False,
 ) -> GenerationHistoryPage:
     """A page of an owned brand's finished Generations, newest first."""
-    get_owned_brand(user_id, brand_id)
+    get_owned_brand(user_id, brand_id, for_agent=for_agent)
 
     if provider is not None and provider not in _PROVIDERS:
         raise ValidationError("VALIDATION_ERROR", f"Invalid provider filter: {provider}")
@@ -629,12 +708,21 @@ def list_history(
     if has_next and rows:
         next_cursor = encode_cursor(rows[-1]["created_at"], rows[-1]["id"])
 
+    signed = sign_image_urls(
+        [row[key] for row in rows for key in ("image_path", "preview_path") if row.get(key)]
+    )
+
     logger.info(
         "history list brand_id=%s provider=%s status=%s cursor=%s returned=%d has_next=%s",
         brand_id, provider, status, bool(cursor), len(rows), has_next,
     )
     return GenerationHistoryPage(
-        items=[build_history_item(row) for row in rows],
+        items=[
+            build_history_item(
+                row, signed.get(row.get("image_path")), signed.get(row.get("preview_path"))
+            )
+            for row in rows
+        ],
         next_cursor=next_cursor,
         page_size=HISTORY_PAGE_SIZE,
     )
@@ -655,12 +743,15 @@ def _find_generation(brand_id, generation_id) -> dict:
     return result.data
 
 
-def get_generation(user_id: str, brand_id, generation_id) -> GenerationDetailResponse:
+def get_generation(
+    user_id: str, brand_id, generation_id, *, for_agent: bool = False
+) -> GenerationDetailResponse:
     """A finished Generation of an owned brand; in-flight ones are not found."""
-    brand = get_owned_brand(user_id, brand_id)
+    brand = get_owned_brand(user_id, brand_id, for_agent=for_agent)
     row = _find_generation(brand_id, generation_id)
     if row["status"] not in _TERMINAL_STATUSES:
         raise _generation_not_found()
+    ensure_preview(row)
 
     logger.info(
         "history detail brand_id=%s generation_id=%s status=%s",
@@ -669,7 +760,7 @@ def get_generation(user_id: str, brand_id, generation_id) -> GenerationDetailRes
     return build_detail_response(row, brand["name"])
 
 
-def _is_already_missing_storage_error(exc: Exception) -> bool:
+def is_missing_object_error(exc: Exception) -> bool:
     status_code = str(getattr(exc, "status", ""))
     error_code = str(getattr(exc, "code", "")).lower()
     message = str(getattr(exc, "message", str(exc))).lower()
@@ -688,11 +779,19 @@ def delete_generation(user_id: str, brand_id, generation_id) -> None:
     row = _find_generation(brand_id, generation_id)
 
     image_path = row.get("image_path")
+    private_paths = [p for p in (image_path, row.get("preview_path")) if p]
+    # The public bucket may still hold an original that the private-storage
+    # migration has not moved yet; remove it too so it never outlives the row.
+    removals = [(settings.GENERATIONS_BUCKET, private_paths)]
     if image_path:
+        removals.append((settings.STORAGE_BUCKET, [image_path]))
+    for bucket_name, paths in removals:
+        if not paths:
+            continue
         try:
-            client.storage.from_(settings.STORAGE_BUCKET).remove([image_path])
+            client.storage.from_(bucket_name).remove(paths)
         except StorageException as exc:
-            if not _is_already_missing_storage_error(exc):
+            if not is_missing_object_error(exc):
                 logger.warning(
                     "storage delete failed brand_id=%s generation_id=%s path=%s error=%s",
                     brand_id, generation_id, image_path, exc,

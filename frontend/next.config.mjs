@@ -8,6 +8,10 @@ if (supabaseUrl) {
     protocol: protocol.replace(':', ''),
     hostname,
     port,
+    // Logos only. Generated images are private and served through 24-hour
+    // signed URLs (`/storage/v1/object/sign/**`); they are rendered with plain
+    // <img> and deliberately NOT allowed here, so the Next.js image optimizer
+    // never caches one beyond its signed lifetime.
     pathname: '/storage/v1/object/public/**',
   });
 }
