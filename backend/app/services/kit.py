@@ -53,8 +53,8 @@ def _kit_row(brand_id, columns: str) -> dict | None:
     return result.data if result is not None else None
 
 
-def get_kit(user_id: str, brand_id) -> KitResponse:
-    brand = get_owned_brand(user_id, brand_id)
+def get_kit(user_id: str, brand_id, *, for_agent: bool = False) -> KitResponse:
+    brand = get_owned_brand(user_id, brand_id, for_agent=for_agent)
     return _to_response(brand, _kit_row(brand_id, "*"))
 
 

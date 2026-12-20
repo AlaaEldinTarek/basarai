@@ -197,6 +197,7 @@ class FakeSupabase:
             row.setdefault("updated_at", FIXED_TIMESTAMP)
         if table == "brands":
             row.setdefault("logo_path", None)
+            row.setdefault("agent_access_enabled", False)
         return row
 
     def table(self, name):
