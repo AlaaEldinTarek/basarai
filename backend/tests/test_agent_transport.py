@@ -1,5 +1,6 @@
 import asyncio
 import io
+import json
 from uuid import uuid4
 
 import httpx
@@ -122,6 +123,9 @@ def test_default_off(client):
         "after_marker",
         "withdraw",
         "missing_key",
+        "access_off",
+        "logo_removed",
+        "limited",
         "upload_retry",
         "delete_during_call",
         "delete_during_upload",
@@ -160,6 +164,8 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
         }
     ]
     fake.secrets["secret"] = "fake"
+    if fault == "logo_removed":
+        fake.tables["brands"][0]["logo_path"] = "logo.png"
 
     fake.tables["agent_connections"] = [
         {
@@ -167,15 +173,26 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
             "user_id": "mine",
             "spending_approved": True,
             "scopes": ["generations:read", "generations:write"],
+            "client_name": "Registered client",
+            "client_version": "2.0",
         }
     ]
 
     def reserve(**params):
+        connection = next(
+            c
+            for c in fake.tables["agent_connections"]
+            if c["id"] == params["p_connection"]
+        )
+        if fault == "limited":
+            return {"outcome": "RATE_LIMITED", "retry_after_seconds": 42}
         row = fake._reserve_generation_request(
             {
                 "p_user_id": "mine",
                 "p_brand_id": B,
                 "p_source": "mcp",
+                "p_client_name": connection["client_name"],
+                "p_client_version": connection["client_version"],
                 "p_idempotency_key": params["p_key"],
                 "p_fingerprint": params["p_fingerprint"],
                 **{"p_" + k: v for k, v in params["p_input"].items()},
@@ -211,22 +228,52 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
 
     patch_everywhere(monkeypatch, "openai_generate", provider)
 
-    def send():
+    def send(prompt="test the queue"):
         result = call(
             client,
             "generate_image",
             "generations:read,generations:write",
             brand_id=B,
-            prompt="test the queue",
+            prompt=prompt,
+            logo_mode="watermark" if fault == "logo_removed" else "none",
             provider="openai",
             platform_preset="instagram_post",
             idempotency_key="same",
         )
         return result.json()["result"]["structuredContent"]
 
+    if fault == "limited":
+        error = send()
+        assert error["code"] == "RATE_LIMITED" and error["retryable"]
+        assert error["retry_after_seconds"] == 42
+        assert not wakes and not asyncio.run(worker.run_once()) and not calls
+        return
     assert send()["status"] == "pending"
+    [generation] = fake.tables["generations"]
+    assert (
+        generation["source"],
+        generation["client_name"],
+        generation["client_version"],
+    ) == ("mcp", "Registered client", "2.0")
+    assert send("changed prompt")["code"] == "IDEMPOTENCY_CONFLICT"
+    assert len(fake.tables["generation_requests"]) == 1
     assert send()["idempotency_replay"] and not calls
     assert wakes == [1]
+    if fault in ("access_off", "logo_removed"):
+        brand = fake.tables["brands"][0]
+        if fault == "access_off":
+            brand["agent_access_enabled"] = False
+        else:
+            brand["logo_path"] = None
+        asyncio.run(worker.run_once())
+        assert generation["error_code"] == "CANCELLED_BEFORE_DISPATCH"
+        assert not generation.get("dispatched_at")
+        assert fake.tables["generation_requests"][0]["refunded_at"]
+        assert send()["code"] == (
+            "NOT_FOUND" if fault == "access_off" else "CANCELLED_BEFORE_DISPATCH"
+        )
+        assert not asyncio.run(worker.run_once()) and not calls
+        return
     if fault == "missing_key":
         fake.tables["provider_keys"].clear()
         asyncio.run(worker.run_once())
@@ -285,12 +332,48 @@ def test_paid_auth_and_poll(transport, monkeypatch, caplog):
     monkeypatch.setattr(
         agent_server.agent_generations,
         "poll",
-        lambda *a: {"id": gid, "status": "processing"},
+        lambda *a: {
+            "id": gid,
+            "status": "processing",
+            "image_url": "https://storage.example/signed?token=private-link",
+        },
     )
     assert call(c, "generate_image", both, **inputs).json()["result"][
         "structuredContent"
     ]["idempotency_replay"]
     logs = [r.getMessage() for r in caplog.records if r.name == "app.agent_server"]
+    entry = json.loads(logs[-1])
+    assert set(entry) == {
+        "event",
+        "request_id",
+        "connection_id",
+        "user_id",
+        "client_name",
+        "tool",
+        "brand_id",
+        "generation_id",
+        "source",
+        "idempotency_replay",
+        "outcome",
+        "latency_ms",
+    }
+    assert entry["request_id"] and entry["latency_ms"] >= 0
+    assert (
+        entry["connection_id"],
+        entry["user_id"],
+        entry["brand_id"],
+        entry["generation_id"],
+    ) == ("test", "mine", B, gid)
+    assert (entry["source"], entry["tool"], entry["outcome"]) == (
+        "mcp",
+        "generate_image",
+        "processing",
+    )
+    assert entry["idempotency_replay"] is True
+    assert all(
+        value not in caplog.text
+        for value in (both, "private-link", "storage.example", "Bearer ")
+    )
     assert (
         "idempotency_replay" in logs[-1]
         and "Coffee" not in str(logs)
@@ -385,7 +468,7 @@ def test_hidden(transport, tool):
     assert not fake.signed_urls
 
 
-def test_history(transport):
+def test_history(transport, monkeypatch):
     c, fake = transport
     rows = []
     for i in range(25):
@@ -434,7 +517,28 @@ def test_history(transport):
         len([x for x in run(include_preview=True)["content"] if x["type"] == "image"])
         == 4
     )
+    # Simulate the storage boundary, including rejection at the expiry instant.
+    clock = 0
+    expires = {}
+    bucket_type = type(fake.storage.from_("brand-generations"))
+    sign = bucket_type._signed_url
+
+    def timed_sign(bucket, path, expires_in):
+        url = sign(bucket, path, expires_in) + f"&issued={clock}"
+        expires[url] = clock + expires_in
+        return url
+
+    monkeypatch.setattr(bucket_type, "_signed_url", timed_sign)
     result = run("get_generation", generation_id=identifier)
+    first = result["structuredContent"]["image_url"]
+    clock += 86399
+    assert clock < expires[first]
+    clock += 1
+    assert clock >= expires[first]
+    fresh = run("get_generation", generation_id=identifier)["structuredContent"][
+        "image_url"
+    ]
+    assert fresh != first and expires[fresh] == clock + 86400
     assert result["content"][-1]["type"] == "image", result
     rows[-1]["preview_path"] = None
     image = io.BytesIO()
@@ -491,6 +595,35 @@ def test_options_follow_rest_validation(transport, monkeypatch, active):
         "brands:read,generations:read,generations:write",
         brand_id=B,
     ).json()["result"]["structuredContent"]
+    for has_logo in (False, True):
+        brand = fake.tables["brands"][0]
+        brand["logo_path"] = "logo.png" if has_logo else None
+        options = call(
+            client,
+            "list_generation_options",
+            "brands:read,generations:read,generations:write",
+            brand_id=B,
+        ).json()["result"]["structuredContent"]
+        assert options["can_generate"] == active
+        for mode in options["logo_modes"]:
+            try:
+                generations.validate_generation_request(
+                    brand,
+                    provider="openai",
+                    platform_preset="instagram_post",
+                    logo_mode=mode["id"],
+                )
+            except ValidationError as error:
+                if error.code == "LOGO_REQUIRED":
+                    assert not mode["available"] and mode["reason"] == error.code
+                else:
+                    assert error.code in options["blocking_reasons"]
+            else:
+                assert (
+                    mode["available"]
+                    and mode["reason"] is None
+                    and options["can_generate"]
+                )
     try:
         generations.validate_generation_request(
             fake.tables["brands"][0],

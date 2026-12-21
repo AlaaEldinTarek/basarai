@@ -169,3 +169,15 @@ def test_spending_withdrawal_allows_only_existing_outcome(db, account):
     assert replay["generation_id"] == original["generation_id"]
     assert replay["state"] == "failed"
     assert reserve(db, account, "new")["outcome"] == "SPENDING_NOT_APPROVED"
+
+
+def test_reserved_generation_uses_registry_identity(db, account):
+    db.execute(
+        "update agent_connections set client_name='Clerk name',client_version='1.2' where id=%s",
+        (account[1],),
+    )
+    gid = reserve(db, account, "identity")["generation_id"]
+    row = db.execute(
+        "select source,client_name,client_version from generations where id=%s", (gid,)
+    ).fetchone()
+    assert row == ("mcp", "Clerk name", "1.2")
