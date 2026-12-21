@@ -20,7 +20,7 @@ interface UseGenerateResult {
 // Generation. Resubmitting the same inputs after one of these reuses the
 // idempotency key, so the backend returns the original outcome instead of
 // charging the provider again.
-const UNCERTAIN_CODES = new Set(['GATEWAY_TIMEOUT', 'BACKEND_UNREACHABLE', 'UNKNOWN'])
+const UNCERTAIN_CODES = new Set(['GENERATION_PENDING', 'GATEWAY_TIMEOUT', 'BACKEND_UNREACHABLE', 'UNKNOWN'])
 
 function isUncertainFailure(err: unknown): boolean {
   if (err instanceof ApiError) return UNCERTAIN_CODES.has(err.code)
@@ -34,7 +34,11 @@ export function useGenerate(brandId: string): UseGenerateResult {
   // outcome is unknown so a retry of the same inputs is deduplicated.
   const pendingRequest = useRef<{ inputs: string; key: string } | null>(null)
 
+  const uncertainCharge = useRef(false)
+
   async function generate(body: GenerateRequest) {
+    if (uncertainCharge.current && !window.confirm('The previous generation may have been charged. Start a new paid generation?')) return
+    uncertainCharge.current = false
     const inputs = JSON.stringify([brandId, body])
     const key =
       pendingRequest.current?.inputs === inputs
@@ -57,6 +61,7 @@ export function useGenerate(brandId: string): UseGenerateResult {
     } catch (err) {
       if (!isUncertainFailure(err)) pendingRequest.current = null
       const code = err instanceof ApiError ? err.code : 'UNKNOWN'
+      uncertainCharge.current = code === 'PROVIDER_OUTCOME_UNKNOWN'
       const message =
         err instanceof Error ? err.message : 'Something went wrong. Please try again.'
       setState({ status: 'error', code, message })

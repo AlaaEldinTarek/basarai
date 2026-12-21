@@ -38,10 +38,9 @@ async def openai_generate(
         )
         if response.status_code >= 400:
             logger.error(
-                "openai_generate http error: status=%s request_id=%s body=%s",
+                "openai_generate http error: status=%s request_id=%s",
                 response.status_code,
                 response.headers.get("x-request-id"),
-                response.text[:1000],
             )
         response.raise_for_status()
         data = response.json()

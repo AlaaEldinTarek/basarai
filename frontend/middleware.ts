@@ -5,6 +5,8 @@ import { NextResponse } from 'next/server'
 // it public means an expired session gets the backend's 401 JSON (which
 // lib/api.ts handles) instead of a 307 to the login page's HTML.
 const isPublic = createRouteMatcher([
+  '/mcp',
+  '/.well-known/oauth-protected-resource(.*)',
   '/',
   '/login(.*)',
   '/signup(.*)',

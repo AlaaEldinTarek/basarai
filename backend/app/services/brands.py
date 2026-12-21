@@ -11,6 +11,7 @@ from app.config import settings
 from app.core.supabase import get_service_client
 from app.core.vault import delete_secret
 from app.models.brand import BrandListItem, BrandResponse
+from app.services import generation_queue
 from app.services.errors import (
     ConflictError,
     NotFoundError,
@@ -190,6 +191,11 @@ def delete_brand(user_id: str, brand_id, confirm_name: str) -> None:
         raise ValidationError(
             "NAME_MISMATCH", "Confirmation name does not match brand name"
         )
+    # Cancel queued work before Dispatch. Dispatched work runs on, but the
+    # worker discards its result once the Brand row is gone.
+    cancelled = generation_queue.cancel_brand(brand_id)
+    logger.info("worker event=cancel brand_id=%s cancelled=%d reason=brand_deleted", brand_id, cancelled)
+
     client = get_service_client()
     bucket = client.storage.from_(settings.STORAGE_BUCKET)
 

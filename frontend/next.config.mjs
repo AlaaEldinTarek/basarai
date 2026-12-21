@@ -1,3 +1,4 @@
+const backendOrigin = 'http://127.0.0.1:' + (process.env.BACKEND_PORT || '8000');
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const remotePatterns = [];
 
@@ -24,14 +25,17 @@ const nextConfig = {
   },
   async rewrites() {
     return {
-      beforeFiles: [],
+      // /mcp must precede the dashboard's dynamic /[brandId] route.
+      beforeFiles: ['/mcp', '/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp'].map(source => ({
+        source, destination: backendOrigin + source,
+      })),
       afterFiles: [],
       fallback: [
         {
           // Build-time destination. Standalone does not re-read next.config at
           // start, so this must match the container default BACKEND_PORT (8000).
           source: '/api/:path*',
-          destination: 'http://127.0.0.1:8000/:path*',
+          destination: backendOrigin + '/:path*',
         },
       ],
     };

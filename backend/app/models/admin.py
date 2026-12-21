@@ -16,6 +16,10 @@ class GenerationProviderBreakdown(BaseModel):
 
 
 class AdminStatsResponse(BaseModel):
+    generations_by_source: dict[str, int]
+    active_connections: int
+    failed_agent_generations: int
+    uncertain_outcomes: int
     total_accounts: int
     total_brands: int
     total_generations: int
