@@ -1,14 +1,26 @@
+import asyncio
+import io
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from PIL import Image
 
 from app import agent_server
 from app.config import settings
 from app.main import lifespan
 from app.services import connections
-from tests.fake_supabase import FIXED_TIMESTAMP, FakeSupabase, patch_everywhere
+from app.services.providers.base import ProviderResult
+from tests.fake_supabase import (
+    FIXED_TIMESTAMP,
+    FakeSupabase,
+    SimulatedCrash,
+    patch_everywhere,
+)
 
 URL = "http://localhost:3000/mcp"
 B = str(uuid4())
@@ -77,9 +89,136 @@ def call(client, name="list_brands", scope="brands:read", **args):
     )
 
 
+@pytest.mark.asyncio
+async def test_official_sdk_in_process(transport):
+    app = FastAPI()
+    agent_server.install(app)
+    async with (
+        app.state.mcp.session_manager.run(),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            headers={"Authorization": "Bearer brands:read,generations:read"},
+        ) as http,
+        streamable_http_client(URL, http_client=http) as (read, write, _),
+        ClientSession(read, write) as sdk,
+    ):
+        await sdk.initialize()
+        assert {t.name for t in (await sdk.list_tools()).tools} == set(
+            agent_server.PERMISSIONS
+        )
+        response = await sdk.call_tool("list_brands", {})
+        assert response.structuredContent["brands"][0]["id"] == B
+
+
 def test_default_off(client):
     assert client.post("/mcp").status_code == 404
     assert client.get("/.well-known/oauth-protected-resource").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "after_marker",
+        "upload_retry",
+        "delete_during_call",
+        "delete_during_upload",
+    ],
+)
+def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_worker):
+    worker = inline_generation_worker
+    client, fake = transport
+    monkeypatch.setattr(settings, "MCP_GENERATION_WAIT_SECONDS", 0)
+    monkeypatch.setattr(
+        connections,
+        "touch",
+        lambda data: {
+            "id": "test",
+            "user_id": "mine",
+            "scopes": data["scopes"],
+            "spending_approved": True,
+        },
+    )
+    fake.tables["provider_keys"] = [
+        {
+            "id": "k",
+            "brand_id": B,
+            "provider": "openai",
+            "is_active": True,
+            "vault_secret_id": "secret",
+        }
+    ]
+    fake.secrets["secret"] = "fake"
+
+    def reserve(**params):
+        return fake._reserve_generation_request(
+            {
+                "p_user_id": "mine",
+                "p_brand_id": B,
+                "p_source": "mcp",
+                "p_idempotency_key": params["p_key"],
+                "p_fingerprint": params["p_fingerprint"],
+                **{"p_" + k: v for k, v in params["p_input"].items()},
+            }
+        )[0]
+
+    monkeypatch.setattr(fake, "_rpc_reserve_agent_generation", reserve, raising=False)
+
+    def delete(*args):
+        fake.table("brands").delete().eq("id", B).execute()
+
+    def fail_once(*args):
+        fake.before_upload.clear()
+        raise RuntimeError("interrupted upload")
+
+    if fault == "delete_during_upload":
+        fake.before_upload.append(delete)
+    if fault == "upload_retry":
+        fake.before_upload.append(fail_once)
+    calls = []
+
+    async def provider(**kwargs):
+        calls.append(1)
+        if fault == "after_marker":
+            raise SimulatedCrash()
+        if fault == "delete_during_call":
+            delete()
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 16)).save(buf, format="PNG")
+        return ProviderResult(buf.getvalue(), "provider-id")
+
+    patch_everywhere(monkeypatch, "openai_generate", provider)
+
+    def send():
+        result = call(
+            client,
+            "generate_image",
+            "generations:read,generations:write",
+            brand_id=B,
+            prompt="test the queue",
+            provider="openai",
+            platform_preset="instagram_post",
+            idempotency_key="same",
+        )
+        return result.json()["result"]["structuredContent"]
+
+    assert send()["status"] == "pending"
+    assert send()["idempotency_replay"] and not calls
+    if fault == "after_marker":
+        with pytest.raises(SimulatedCrash):
+            asyncio.run(worker.run_once())
+        fake.tables["generations"][0]["locked_until"] = "2000-01-01T00:00:00+00:00"
+        asyncio.run(worker.sweep())
+        assert send()["requires_user_confirmation"]
+    else:
+        asyncio.run(worker.run_once())
+        if fault.startswith("delete"):
+            assert send()["code"] == "NOT_FOUND"
+            assert not fake.bucket("brand-generations")
+        else:
+            assert send()["status"] == "succeeded"
+    assert not asyncio.run(worker.run_once())
+    assert len(calls) == 1
 
 
 def test_paid_auth_and_poll(transport, monkeypatch, caplog):

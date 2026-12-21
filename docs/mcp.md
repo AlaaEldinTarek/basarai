@@ -2,10 +2,47 @@
 
 Keep MCP_ENABLED false in production until private Generation storage has been migrated and verified. Start with a development environment and a disposable Brand.
 
-1. Apply the migrations through the Agent Connection registry on the target environment. In Clerk Development open OAuth applications, then Scopes. Create and advertise brands:read (view Brands and Brand Kits), generations:read (view prompts and images) and generations:write (generate with your own OpenAI or Google account, charges may apply).
+1. Apply the migrations through 00025 (including worker cleanup) on the target environment. In Clerk Development open OAuth applications, then Scopes. Create and advertise brands:read (view Brands and Brand Kits), generations:read (view prompts and images) and generations:write (generate with your own OpenAI or Google account, charges may apply).
 2. In Settings enable S256 PKCE, opaque access tokens, audience inclusion and consent. Use Basar branding. Publish CIMD and explicitly register the client metadata URL. Only enable DCR for clients requiring it. Keep unknown clients restricted. Default to both read scopes, allow write only when needed. Clerk includes offline access. See the [live findings](clerk-grant-spike.md).
 3. Set MCP_ENABLED=true and MCP_RESOURCE_URL to the externally visible HTTPS URL ending in /mcp. HTTP is accepted only for loopback development. Supply CLERK_SECRET_KEY and CLERK_ISSUER from the same instance on the backend. Restart the server. The frontend proxy forwards MCP and resource metadata without a web session.
 4. In the web app, enable Agent Access for the test Brand. Add the resource URL to a client, authorize, and call list_brands. Check that other Brands stay hidden. The client must request the exact resource as audience.
 5. Under Account → Connected agents, check the client identifier, then Disconnect. Retry immediately and expect HTTP 401. This action blocks all grants for the same user and client, including fresh consents. Use a disposable client for this test. The web session cannot revoke an external OAuth grant without its token. Basar retains no raw tokens.
 
 A signed image link remains usable for up to 24 hours. A client can retain previews after disconnect. Keep real customer material out of development tests.
+
+## Client setup
+
+Replace https://basar.example/mcp with the exact configured resource URL. Use a publicly reachable HTTPS development deployment for hosted clients.
+
+### Claude Code
+
+```sh
+claude mcp add --transport http basar https://basar.example/mcp
+```
+
+Use /mcp to authenticate. See [Claude Code MCP setup](https://code.claude.com/docs/en/mcp).
+
+### Codex CLI
+
+```sh
+codex mcp add basar --url https://basar.example/mcp
+codex mcp login basar
+```
+
+See [Codex MCP setup](https://developers.openai.com/codex/mcp).
+
+### Claude.ai and Claude Desktop
+
+In each client, open Settings → Connectors → Add custom connector. Set the name to Basar and paste the URL below. Select Connect and approve the requested read permissions. See [Anthropic's connector instructions](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
+
+```text
+https://basar.example/mcp
+```
+
+## Paid work and verification
+
+Enable MCP_GENERATION_ENABLED only after verifying the worker and applying migrations through 00025. Require both generations:read and generations:write and explicit approval in Connected agents. Enabling spending allows this client to charge the user's OpenAI or Google account for eligible Brands. Authorization defaults alone do not prevent spending.
+
+Call list_generation_options first. Use a new idempotency key per intentional Generation and reuse it for retries for 30 days after completion. The server waits up to MCP_GENERATION_WAIT_SECONDS (40 by default). Poll get_generation for pending or processing results. A timeout does not cancel work. On PROVIDER_OUTCOME_UNKNOWN ask the user before trying a new key because billing may have occurred. If previews do not render, follow the signed URL.
+
+For each client, record the client version, issuer, granted permissions, and whether the preview renders. Check hidden Brands, pagination, repeated keys, the hourly and daily caps, and disconnect while a job is queued. Use a fake provider for crash recovery and spending tests. Real-client compatibility is pending until these steps are exercised.

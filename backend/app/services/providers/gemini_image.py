@@ -20,7 +20,9 @@ def gemini_generate(
     logger.info("gemini_generate: model=%s aspect_ratio=%s", model, aspect_ratio)
     client = genai.Client(
         api_key=api_key,
-        http_options=genai_types.HttpOptions(timeout=120000),
+        http_options=genai_types.HttpOptions(
+            timeout=120000, retry_options=genai_types.HttpRetryOptions(attempts=1)
+        ),
     )
     response = client.models.generate_content(
         model=model,

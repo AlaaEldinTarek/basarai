@@ -1,4 +1,5 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
@@ -9,16 +10,39 @@ from fastapi.responses import JSONResponse
 from app import agent_server
 from app.config import settings
 from app.routers import admin, brands, generations, health, keys, kit, me
+from app.services import generation_queue
 from app.services.errors import ServiceError
+from app.services.generation_worker import Worker
+
+
+@asynccontextmanager
+async def queue_lifespan(_app: FastAPI):
+    if not settings.GENERATION_WORKER_ENABLED:
+        yield
+        return
+    worker = Worker()
+    # Startup recovery: requeue or settle work whose lease expired while down.
+    await worker.sweep()
+    generation_queue.set_enqueue_listener(worker.wake)
+    loop_task = asyncio.create_task(worker.run_forever())
+    try:
+        yield
+    finally:
+        generation_queue.set_enqueue_listener(None)
+        await worker.stop(settings.GENERATION_SHUTDOWN_GRACE_SECONDS)
+        loop_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await loop_task
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if hasattr(_app.state, "mcp"):
-        async with _app.state.mcp.session_manager.run():
+    async with queue_lifespan(_app):
+        if hasattr(_app.state, "mcp"):
+            async with _app.state.mcp.session_manager.run():
+                yield
+        else:
             yield
-    else:
-        yield
 
 
 app = FastAPI(
