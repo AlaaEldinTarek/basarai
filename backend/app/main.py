@@ -21,6 +21,15 @@ async def queue_lifespan(_app: FastAPI):
         yield
         return
     worker = Worker()
+    try:
+        async with running_worker(worker):
+            yield
+    finally:
+        worker.close()
+
+
+@asynccontextmanager
+async def running_worker(worker: Worker):
     # Startup recovery: requeue or settle work whose lease expired while down.
     await worker.sweep()
     generation_queue.set_enqueue_listener(worker.wake)

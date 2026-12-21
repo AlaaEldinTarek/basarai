@@ -29,8 +29,11 @@ def inline_generation_worker(monkeypatch):
     monkeypatch.setattr(generation_worker, "LOCAL_STEP_DELAYS", (0, 0))
     worker = generation_worker.Worker(worker_id="inline-test-worker")
     generation_queue.set_enqueue_listener(worker.run_until_idle)
-    yield worker
-    generation_queue.set_enqueue_listener(None)
+    try:
+        yield worker
+    finally:
+        generation_queue.set_enqueue_listener(None)
+        worker.close()
 
 
 @pytest.fixture

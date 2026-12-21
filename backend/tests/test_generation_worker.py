@@ -79,7 +79,11 @@ def provider(monkeypatch):
 def worker(db):
     # Stepped by each test; nothing runs in the background.
     generation_queue.set_enqueue_listener(None)
-    return Worker(worker_id="test-worker")
+    instance = Worker(worker_id="test-worker")
+    try:
+        yield instance
+    finally:
+        instance.close()
 
 
 def _enqueue(key="key-1", brand_id=BRAND_ID, source="web"):
@@ -425,3 +429,70 @@ def test_web_wait_expiration_does_not_start_another_generation(db, worker, monke
         assert response.json()["error"]["code"] == "GENERATION_PENDING"
     [row] = db.tables["generations"]
     assert row["status"] == "pending"
+
+
+def test_renewals_survive_saturated_worker_and_default_pools(db, worker, monkeypatch):
+    """Keep every blocking slot occupied until each paid call has renewed twice."""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from app.services import generation_worker
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        release = Event()
+        count = 2
+        pool = Worker(worker_id="busy", concurrency=count, web_reserved_slots=0, heartbeat_seconds=0.02)
+        ids = [_enqueue(key=f"paid-{i}") for i in range(count)]
+        db.tables["provider_keys"][0]["provider"] = "gemini"
+        for gid in ids:
+            _row(db, gid)["provider"] = "gemini"
+        started = asyncio.Queue()
+        renewed = asyncio.Queue()
+        heartbeat = generation_queue.heartbeat
+
+        def block(stage):
+            loop.call_soon_threadsafe(started.put_nowait, stage)
+            assert release.wait(10), "saturation test stalled"
+
+        def slow_provider(**kwargs):
+            block("provider")
+            return ProviderResult(_png(), "req_busy")
+
+        def renew(claim, seconds):
+            ok = heartbeat(claim, seconds)
+            if ok:
+                loop.call_soon_threadsafe(renewed.put_nowait, claim.id)
+            return ok
+
+        monkeypatch.setattr(generation_worker, "gemini_generate", slow_provider)
+        monkeypatch.setattr(generation_queue, "heartbeat", renew)
+        tasks = [loop.run_in_executor(None, block, "default")]
+        try:
+            async with asyncio.timeout(5):
+                assert await started.get() == "default"
+                # Claim serially because the in-memory database has no row locks.
+                claims = [pool.claim() for _ in ids]
+                tasks.extend(asyncio.create_task(pool.process(c)) for c in claims)
+                for _ in ids:
+                    assert await started.get() == "provider"
+                tasks.extend(asyncio.create_task(pool._blocking(block, "storage")) for _ in ids)
+                for _ in ids:
+                    assert await started.get() == "storage"
+                while not renewed.empty():
+                    renewed.get_nowait()
+                for _ in range(2):
+                    remaining = set(ids)
+                    while remaining:
+                        remaining.discard(await renewed.get())
+        finally:
+            release.set()
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                pool.close()
+        assert all(_row(db, gid)["status"] == "succeeded" for gid in ids)
+
+    asyncio.run(exercise())

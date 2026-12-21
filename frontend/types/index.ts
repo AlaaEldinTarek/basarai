@@ -225,3 +225,14 @@ export interface AdminBrandsPage {
   per_page: number
   total: number
 }
+
+export type AgentConnection = {
+  id: string
+  revoked_at: string | null
+  client_id: string
+  client_name: string
+  scopes: string[]
+  first_used_at: string
+  last_used_at: string
+  spending_approved: boolean
+}

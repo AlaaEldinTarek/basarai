@@ -16,7 +16,10 @@ export function ConnectedAgents() {
       {agents?.length === 0 && <p className="mt-4 text-sm">No agents connected.</p>}
       {agents?.map(agent => (
         <article className="mt-4 space-y-2 rounded-lg border p-4 text-sm" key={agent.id}>
-          <h3 className="break-all font-semibold">{agent.client_id}</h3>
+          <h3 className="break-all font-semibold">{agent.client_name || agent.client_id}</h3>
+          {agent.client_name && agent.client_name !== agent.client_id && (
+            <p className="break-all text-muted-foreground">Client ID · {agent.client_id}</p>
+          )}
           <p>Last granted permissions · {agent.scopes.join(', ')}</p>
           <p>First used · {new Date(agent.first_used_at).toLocaleString()}</p>
           <p>Last used · {new Date(agent.last_used_at).toLocaleString()}</p>

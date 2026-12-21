@@ -15,7 +15,10 @@ import logging
 import os
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import UTC, datetime
+from functools import partial
 from uuid import uuid4
 
 from app.config import settings
@@ -101,7 +104,7 @@ def _brand_kit_context(brand_id, brand_name: str) -> BrandContext | None:
     )
 
 
-async def _call_provider(plan: GenerationPlan, api_key: str, full_prompt: str, generation_id) -> ProviderResult:
+async def _call_provider(run_blocking, plan: GenerationPlan, api_key: str, full_prompt: str, generation_id) -> ProviderResult:
     """One provider call. Provider SDK retries are off, so this is the only attempt."""
     try:
         if plan.provider is ProviderEnum.openai:
@@ -116,7 +119,7 @@ async def _call_provider(plan: GenerationPlan, api_key: str, full_prompt: str, g
                 timeout=PROVIDER_TIMEOUT_SECONDS,
             )
         return await asyncio.wait_for(
-            asyncio.to_thread(
+            run_blocking(
                 gemini_generate,
                 api_key=api_key,
                 prompt=full_prompt,
@@ -202,6 +205,25 @@ class Worker:
         self._running: set[asyncio.Task] = set()
         self._wake_event: asyncio.Event | None = None
         self._stopping = False
+        # The SDK can keep a thread after an asyncio timeout. Lease renewal
+        # must never queue behind provider calls, storage I/O or REST polls.
+        self._work = ThreadPoolExecutor(
+            max_workers=2 * self.concurrency, thread_name_prefix="generation-work"
+        )
+        self._renewals = ThreadPoolExecutor(
+            max_workers=self.concurrency, thread_name_prefix="generation-lease"
+        )
+
+    async def _blocking(self, fn, *args, **kwargs):
+        call = partial(fn, *args, **kwargs)
+        return await asyncio.get_running_loop().run_in_executor(
+            self._work, copy_context().run, call
+        )
+
+    def close(self) -> None:
+        """Release executor resources without blocking the server on a slow SDK."""
+        self._work.shutdown(wait=False, cancel_futures=True)
+        self._renewals.shutdown(wait=False, cancel_futures=True)
 
     # -- stepping (also what tests drive) --
 
@@ -219,7 +241,7 @@ class Worker:
 
     async def run_once(self) -> bool:
         """Claim and fully process one job; False when nothing could be claimed."""
-        job = await asyncio.to_thread(self.claim)
+        job = await self._blocking(self.claim)
         if job is None:
             return False
         await self.process(job)
@@ -232,21 +254,24 @@ class Worker:
     async def process(self, job: ClaimedGeneration) -> None:
         heartbeat = asyncio.create_task(self._heartbeat(job))
         try:
-            prepared = await asyncio.to_thread(self._prepare, job)
+            prepared = await self._blocking(self._prepare, job)
             if prepared is None:
                 return
             brand, plan, api_key, full_prompt = prepared
+            if not await self._blocking(self._dispatch, job, plan):
+                return
             try:
-                result = await _call_provider(plan, api_key, full_prompt, job.id)
+                result = await _call_provider(self._blocking, plan, api_key, full_prompt, job.id)
             except ProviderError as exc:
                 if exc.code in {"TIMEOUT", "NETWORK", "PROVIDER_SERVER_ERROR"}:
-                    await asyncio.to_thread(self._fail, job, "PROVIDER_OUTCOME_UNKNOWN", "You may have been charged. Confirm before trying again.", exc.request_id)
+                    await self._blocking(self._fail, job, "PROVIDER_OUTCOME_UNKNOWN", "You may have been charged. Confirm before trying again.", exc.request_id)
                 else:
-                    await asyncio.to_thread(self._fail, job, exc.code, exc.user_message, exc.request_id)
+                    await self._blocking(self._fail, job, exc.code, exc.user_message, exc.request_id)
                 return
-            await asyncio.to_thread(self._finish, job, brand, plan, result)
+            await self._blocking(self._finish, job, brand, plan, result)
         finally:
             heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
 
     def _prepare(self, job: ClaimedGeneration):
         row = job.row
@@ -293,16 +318,18 @@ class Worker:
             self._fail(job, "INTERNAL_ERROR", "Internal error")
             return
 
+        return brand, plan, api_key, full_prompt
+
+    def _dispatch(self, job: ClaimedGeneration, plan: GenerationPlan) -> bool:
         if not generation_queue.mark_dispatched(job):
             outcome = generation_queue.fetch_generation(job.id)
             if outcome and outcome.get("error_code") == "CANCELLED_BEFORE_DISPATCH":
                 _event("cancel", job.id, step="dispatch")
             else:
                 _event("stale", job.id, step="dispatch")
-            return
+            return False
         _event("dispatch", job.id, provider=plan.provider.value)
-
-        return brand, plan, api_key, full_prompt
+        return True
 
     def _finish(self, job: ClaimedGeneration, brand: dict, plan: GenerationPlan, result: ProviderResult) -> None:
         """Post-process, store and complete. Only these local steps are retried."""
@@ -364,8 +391,12 @@ class Worker:
         while True:
             await asyncio.sleep(self.heartbeat_seconds)
             try:
-                if not await asyncio.to_thread(generation_queue.heartbeat, job, self.lease_seconds):
-                    _event("stale", job.id, step="heartbeat")
+                renewed = await asyncio.get_running_loop().run_in_executor(
+                    self._renewals, generation_queue.heartbeat, job, self.lease_seconds
+                )
+                if not renewed:
+                    # Normal completion may race a renewal. Only the fenced
+                    # completion RPC determines whether the lease was lost.
                     return
             except Exception as exc:
                 logger.warning("heartbeat failed generation_id=%s error=%s", job.id, type(exc).__name__)
@@ -373,7 +404,7 @@ class Worker:
     # -- maintenance --
 
     async def sweep(self) -> None:
-        await asyncio.to_thread(self._sweep)
+        await self._blocking(self._sweep)
 
     def _sweep(self) -> None:
         """Recover expired leases, close orphaned requests, purge, remove orphaned files."""
@@ -432,7 +463,7 @@ class Worker:
         if self._wake_event is not None:
             self._wake_event.set()
 
-    async def _run_job(self, job: ClaimedGeneration) -> None:
+    async def _run_generation(self, job: ClaimedGeneration) -> None:
         try:
             await self.process(job)
         except Exception:
@@ -446,13 +477,13 @@ class Worker:
         while not self._stopping:
             while len(self._running) < self.concurrency and not self._stopping:
                 try:
-                    job = await asyncio.to_thread(self.claim)
+                    job = await self._blocking(self.claim)
                 except Exception:
                     logger.error("worker claim failed")
                     break
                 if job is None or self._stopping:
                     break
-                task = asyncio.create_task(self._run_job(job))
+                task = asyncio.create_task(self._run_generation(job))
                 self._running.add(task)
                 task.add_done_callback(self._job_done)
             if loop.time() >= next_sweep:
@@ -477,3 +508,4 @@ class Worker:
             _done, pending = await asyncio.wait(set(self._running), timeout=grace_seconds)
             for task in pending:
                 task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
