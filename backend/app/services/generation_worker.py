@@ -14,6 +14,7 @@ import asyncio
 import logging
 import os
 import socket
+import time
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -24,10 +25,15 @@ from app.models.generation import LogoModeEnum, ProviderEnum
 from app.services import generation_queue
 from app.services.error_mapping import classify_provider_error
 from app.services.errors import ValidationError
-from app.services.generation_queue import Job
-from app.services.generations import GenerationPlan, validate_generation_request
+from app.services.generation_queue import ClaimedGeneration
+from app.services.generations import (
+    GenerationPlan,
+    generations_bucket,
+    store_preview,
+    validate_generation_request,
+)
 from app.services.postprocess import resize_to_preset
-from app.services.preview import make_preview, preview_path_for
+from app.services.preview import preview_path_for
 from app.services.prompt_composer import (
     BrandContext,
     build_platform_context,
@@ -132,36 +138,21 @@ async def _call_provider(plan: GenerationPlan, api_key: str, full_prompt: str, g
             "provider error mapped to %s generation_id=%s provider=%s",
             code, generation_id, plan.provider.value,
         )
-        raise ProviderError(code, user_msg) from exc
-
-
-def _generations_bucket():
-    return get_service_client().storage.from_(settings.GENERATIONS_BUCKET)
+        headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
+        request_id = headers.get("x-request-id") or getattr(exc, "request_id", None)
+        raise ProviderError(code, user_msg, request_id if isinstance(request_id, str) else None) from exc
 
 
 def _discard(paths: list[str]) -> None:
     if not paths:
         return
     try:
-        _generations_bucket().remove(paths)
+        generations_bucket().remove(paths)
     except Exception as exc:
         logger.warning("discard of stored files failed count=%d error=%s", len(paths), type(exc).__name__)
 
 
-def _store_preview(job: Job, image_path: str, image_bytes: bytes) -> str | None:
-    """Best effort: a preview problem never fails a Generation."""
-    preview_path = preview_path_for(image_path)
-    try:
-        _generations_bucket().upload(
-            preview_path, make_preview(image_bytes), {"content-type": "image/jpeg", "upsert": "true"}
-        )
-    except Exception as exc:
-        logger.warning("preview failed generation_id=%s error=%s", job.id, type(exc).__name__)
-        return None
-    return preview_path
-
-
-def _already_completed(job: Job, image_path: str) -> bool:
+def _already_completed(job: ClaimedGeneration, image_path: str) -> bool:
     """Whether an earlier completion attempt committed even though its reply was lost."""
     result = (
         get_service_client()
@@ -214,7 +205,7 @@ class Worker:
 
     # -- stepping (also what tests drive) --
 
-    def claim(self) -> Job | None:
+    def claim(self) -> ClaimedGeneration | None:
         job = generation_queue.claim(
             self.worker_id,
             lease_seconds=self.lease_seconds,
@@ -228,7 +219,7 @@ class Worker:
 
     async def run_once(self) -> bool:
         """Claim and fully process one job; False when nothing could be claimed."""
-        job = self.claim()
+        job = await asyncio.to_thread(self.claim)
         if job is None:
             return False
         await self.process(job)
@@ -238,7 +229,26 @@ class Worker:
         while await self.run_once():
             pass
 
-    async def process(self, job: Job) -> None:
+    async def process(self, job: ClaimedGeneration) -> None:
+        heartbeat = asyncio.create_task(self._heartbeat(job))
+        try:
+            prepared = await asyncio.to_thread(self._prepare, job)
+            if prepared is None:
+                return
+            brand, plan, api_key, full_prompt = prepared
+            try:
+                result = await _call_provider(plan, api_key, full_prompt, job.id)
+            except ProviderError as exc:
+                if exc.code in {"TIMEOUT", "NETWORK", "PROVIDER_SERVER_ERROR"}:
+                    await asyncio.to_thread(self._fail, job, "PROVIDER_OUTCOME_UNKNOWN", "You may have been charged. Confirm before trying again.", exc.request_id)
+                else:
+                    await asyncio.to_thread(self._fail, job, exc.code, exc.user_message, exc.request_id)
+                return
+            await asyncio.to_thread(self._finish, job, brand, plan, result)
+        finally:
+            heartbeat.cancel()
+
+    def _prepare(self, job: ClaimedGeneration):
         row = job.row
         brand = _load_brand(job.brand_id)
         if brand is None:
@@ -253,9 +263,11 @@ class Worker:
             )
         except ValidationError as exc:
             if job.source in ("mcp", "api"):
-                get_service_client().rpc("cancel_agent_claim", {
+                cancelled = get_service_client().rpc("cancel_agent_claim", {
                     "p_generation_id": job.id, "p_lease_id": job.lease_id, "p_reason": exc.code,
                 }).execute()
+                if cancelled.data:
+                    _event("cancel", job.id, reason=exc.code)
             else:
                 self._fail(job, exc.code, exc.message)
             return
@@ -282,31 +294,23 @@ class Worker:
             return
 
         if not generation_queue.mark_dispatched(job):
-            _event("stale", job.id, step="dispatch")
+            outcome = generation_queue.fetch_generation(job.id)
+            if outcome and outcome.get("error_code") == "CANCELLED_BEFORE_DISPATCH":
+                _event("cancel", job.id, step="dispatch")
+            else:
+                _event("stale", job.id, step="dispatch")
             return
         _event("dispatch", job.id, provider=plan.provider.value)
 
-        heartbeat = asyncio.create_task(self._heartbeat(job))
-        try:
-            try:
-                result = await _call_provider(plan, api_key, full_prompt, job.id)
-            except ProviderError as exc:
-                if job.source in ("mcp", "api") and exc.code in {"TIMEOUT", "NETWORK", "PROVIDER_SERVER_ERROR"}:
-                    self._fail(job, "PROVIDER_OUTCOME_UNKNOWN", "You may have been charged. Confirm before trying again.")
-                else:
-                    self._fail(job, exc.code, exc.user_message)
-                return
-            await self._finish(job, brand, plan, result)
-        finally:
-            heartbeat.cancel()
+        return brand, plan, api_key, full_prompt
 
-    async def _finish(self, job: Job, brand: dict, plan: GenerationPlan, result: ProviderResult) -> None:
+    def _finish(self, job: ClaimedGeneration, brand: dict, plan: GenerationPlan, result: ProviderResult) -> None:
         """Post-process, store and complete. Only these local steps are retried."""
         image_path = f"brands/{job.brand_id}/generations/{job.id}.png"
         stored: list[str] = []
         for attempt in range(LOCAL_STEP_ATTEMPTS):
             if attempt:
-                await asyncio.sleep(LOCAL_STEP_DELAYS[min(attempt, len(LOCAL_STEP_DELAYS)) - 1])
+                time.sleep(LOCAL_STEP_DELAYS[min(attempt, len(LOCAL_STEP_DELAYS)) - 1])
             try:
                 image_bytes = resize_to_preset(result.image_bytes, plan.width, plan.height)
                 if plan.logo_mode in _LOGO_MODES_NEEDING_LOGO and plan.brand_has_logo:
@@ -320,12 +324,12 @@ class Worker:
                     _discard(stored)
                     _event("cancel", job.id, reason="brand_deleted", step="upload")
                     return
-                _generations_bucket().upload(
+                generations_bucket().upload(
                     image_path, image_bytes, {"content-type": "image/png", "upsert": "true"}
                 )
                 if image_path not in stored:
                     stored.append(image_path)
-                preview_path = _store_preview(job, image_path, image_bytes)
+                preview_path = store_preview(job.id, image_path, image_bytes, record_path=False)
                 if preview_path and preview_path not in stored:
                     stored.append(preview_path)
 
@@ -350,17 +354,17 @@ class Worker:
         _discard(stored)
         self._fail(job, "INTERNAL_ERROR", "Internal error")
 
-    def _fail(self, job: Job, code: str, message: str) -> None:
-        if generation_queue.fail(job, code, message):
+    def _fail(self, job: ClaimedGeneration, code: str, message: str, request_id: str | None = None) -> None:
+        if generation_queue.fail(job, code, message, request_id):
             _event("complete", job.id, outcome="failed", code=code)
         else:
             _event("stale", job.id, step="fail")
 
-    async def _heartbeat(self, job: Job) -> None:
+    async def _heartbeat(self, job: ClaimedGeneration) -> None:
         while True:
             await asyncio.sleep(self.heartbeat_seconds)
             try:
-                if not generation_queue.heartbeat(job, self.lease_seconds):
+                if not await asyncio.to_thread(generation_queue.heartbeat, job, self.lease_seconds):
                     _event("stale", job.id, step="heartbeat")
                     return
             except Exception as exc:
@@ -369,6 +373,9 @@ class Worker:
     # -- maintenance --
 
     async def sweep(self) -> None:
+        await asyncio.to_thread(self._sweep)
+
+    def _sweep(self) -> None:
         """Recover expired leases, close orphaned requests, purge, remove orphaned files."""
         try:
             for recovered in generation_queue.recover_expired():
@@ -388,7 +395,7 @@ class Worker:
             logger.error("sweep: orphaned file cleanup failed")
 
     def _remove_orphaned_files(self) -> None:
-        bucket = _generations_bucket()
+        bucket = generations_bucket()
         client = get_service_client()
         for row in client.table("generation_cleanup").select("*").limit(100).execute().data:
             path = f"brands/{row['brand_id']}/generations/{row['generation_id']}.png"
@@ -425,7 +432,7 @@ class Worker:
         if self._wake_event is not None:
             self._wake_event.set()
 
-    async def _run_job(self, job: Job) -> None:
+    async def _run_job(self, job: ClaimedGeneration) -> None:
         try:
             await self.process(job)
         except Exception:
@@ -439,11 +446,11 @@ class Worker:
         while not self._stopping:
             while len(self._running) < self.concurrency and not self._stopping:
                 try:
-                    job = self.claim()
+                    job = await asyncio.to_thread(self.claim)
                 except Exception:
                     logger.error("worker claim failed")
                     break
-                if job is None:
+                if job is None or self._stopping:
                     break
                 task = asyncio.create_task(self._run_job(job))
                 self._running.add(task)

@@ -4,7 +4,7 @@ import base64
 import logging
 
 from app.models.generation import LogoModeEnum, ProviderEnum
-from app.services import agent_jobs, brands, generations, kit
+from app.services import agent_generations, brands, generations, kit
 from app.services.errors import ValidationError
 from app.services.presets import PLATFORM_PRESETS, PRESET_TO_ASPECT_RATIO
 
@@ -44,8 +44,8 @@ def options(user, brand_id, connection):
             reason = e.code
         modes.append({"id": mode.value, "available": reason is None, "reason": reason})
     reasons = [] if providers else ["NO_ACTIVE_KEY"]
-    reasons.extend(agent_jobs.blockers(connection))
-    usage = agent_jobs.allowance(user)
+    reasons.extend(agent_generations.blockers(connection))
+    usage = agent_generations.allowance(user)
     if usage["retry_after_seconds"]:
         reasons.append("RATE_LIMITED")
     return {
@@ -73,7 +73,7 @@ def history(user, brand_id, include_preview, **filters):
 
 
 def detail(user, brand_id, generation_id, include_preview):
-    return agent_jobs.poll(user, brand_id, generation_id)
+    return agent_generations.poll(user, brand_id, generation_id)
 
 
 def previews(brand_id, body):
@@ -83,12 +83,12 @@ def previews(brand_id, body):
         if not item.get("image_url"):
             continue
         try:
-            row = generations._find_generation(brand_id, item["id"])
+            row = generations.find_generation(brand_id, item["id"])
             path = generations.ensure_preview(row)
             if not path:
                 continue
             data = base64.b64encode(
-                generations._generations_bucket().download(path)
+                generations.generations_bucket().download(path)
             ).decode("ascii")
         except Exception:
             logging.getLogger(__name__).warning(

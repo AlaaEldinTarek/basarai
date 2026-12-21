@@ -4,6 +4,7 @@ Generating enqueues a job and waits for it; the queue worker
 (``generation_worker``) runs the provider call and post-processing.
 """
 
+import asyncio
 import base64
 import json
 import logging
@@ -150,7 +151,7 @@ def validate_generation_request(
 # --- response building ------------------------------------------------------
 
 
-def _generations_bucket():
+def generations_bucket():
     return get_service_client().storage.from_(settings.GENERATIONS_BUCKET)
 
 
@@ -163,7 +164,7 @@ def sign_image_url(image_path: str | None) -> str | None:
     if not image_path:
         return None
     try:
-        signed = _generations_bucket().create_signed_url(
+        signed = generations_bucket().create_signed_url(
             image_path, settings.SIGNED_URL_TTL_SECONDS
         )
     except StorageException as exc:
@@ -177,7 +178,7 @@ def sign_image_urls(image_paths: list[str]) -> dict[str, str]:
     if not image_paths:
         return {}
     try:
-        results = _generations_bucket().create_signed_urls(
+        results = generations_bucket().create_signed_urls(
             image_paths, settings.SIGNED_URL_TTL_SECONDS
         )
     except StorageException as exc:
@@ -186,7 +187,7 @@ def sign_image_urls(image_paths: list[str]) -> dict[str, str]:
     return {r["path"]: r["signedURL"] for r in results if r.get("signedURL")}
 
 
-def store_preview(generation_id, image_path: str, image_bytes: bytes) -> str | None:
+def store_preview(generation_id, image_path: str, image_bytes: bytes, *, record_path: bool = True) -> str | None:
     """Create and store a Generation's preview; record its path on the row.
 
     Best effort: any failure is logged and yields None, so a preview problem
@@ -195,17 +196,20 @@ def store_preview(generation_id, image_path: str, image_bytes: bytes) -> str | N
     preview_path = preview_path_for(image_path)
     try:
         preview = make_preview(image_bytes)
-        _generations_bucket().upload(
+        generations_bucket().upload(
             preview_path,
             preview,
             {"content-type": "image/jpeg", "upsert": "true"},
         )
+        if not record_path:
+            # Workers persist both paths together under the current lease.
+            return preview_path
         get_service_client().table("generations").update(
             {"preview_path": preview_path}
         ).eq("id", str(generation_id)).execute()
     except Exception as exc:
         logger.warning(
-            "preview failed generation_id=%s error=%s", generation_id, exc
+            "preview failed generation_id=%s error=%s", generation_id, type(exc).__name__
         )
         return None
     return preview_path
@@ -219,10 +223,10 @@ def ensure_preview(row: dict) -> str | None:
     if not image_path:
         return None
     try:
-        original = _generations_bucket().download(image_path)
+        original = generations_bucket().download(image_path)
     except Exception as exc:
         logger.warning(
-            "lazy preview download failed generation_id=%s error=%s", row.get("id"), exc
+            "lazy preview download failed generation_id=%s error=%s", row.get("id"), type(exc).__name__
         )
         return None
     preview_path = store_preview(row["id"], image_path, original)
@@ -338,18 +342,18 @@ async def _await_outcome(generation_id, brand_name: str) -> GenerationResponse:
         # The job keeps running; a retry with the same key picks it up again.
         logger.warning("generate wait timed out generation_id=%s", generation_id)
         raise UpstreamError(
-            "TIMEOUT", "The request took too long to complete. Please try again."
+            "GENERATION_PENDING", "Generation is still pending. Check history or retry with the same idempotency key."
         ) from None
     if row is None:
         raise _generation_not_found()
-    return _outcome_response(row, brand_name)
+    return await asyncio.to_thread(_outcome_response, row, brand_name)
 
 
 async def _replay(reservation: generation_requests.Reservation, brand_id, brand_name: str) -> GenerationResponse:
     """The existing outcome of a Generation Request, without starting new work."""
     generation_requests.raise_if_conflict(reservation)
     try:
-        row = _find_generation(brand_id, reservation.generation_id)
+        row = await asyncio.to_thread(find_generation, brand_id, reservation.generation_id)
     except NotFoundError:
         logger.info(
             "generate replay of deleted generation request_id=%s brand_id=%s",
@@ -362,7 +366,7 @@ async def _replay(reservation: generation_requests.Reservation, brand_id, brand_
     )
     if row["status"] not in _TERMINAL_STATUSES:
         return await _await_outcome(row["id"], brand_name)
-    return _outcome_response(row, brand_name)
+    return await asyncio.to_thread(_outcome_response, row, brand_name)
 
 
 async def generate(
@@ -386,7 +390,7 @@ async def generate(
     job; a provider failure is raised as UpstreamError with the provider
     error code and anything else as INTERNAL_ERROR.
     """
-    brand = get_owned_brand(user_id, brand_id)
+    brand = await asyncio.to_thread(get_owned_brand, user_id, brand_id)
     brand_name = brand["name"]
     key = (
         generation_requests.validate_key(idempotency_key)
@@ -400,15 +404,16 @@ async def generate(
         platform_preset=platform_preset,
         logo_mode=logo_mode,
     )
-    existing = generation_requests.find(user_id, key, fingerprint)
+    existing = await asyncio.to_thread(generation_requests.find, user_id, key, fingerprint)
     if existing is not None:
         return await _replay(existing, brand_id, brand_name)
 
-    plan = validate_generation_request(
-        brand, provider=provider, platform_preset=platform_preset, logo_mode=logo_mode
+    plan = await asyncio.to_thread(
+        validate_generation_request, brand, provider=provider, platform_preset=platform_preset, logo_mode=logo_mode
     )
 
-    reservation = generation_requests.reserve(
+    reservation = await asyncio.to_thread(
+        generation_requests.reserve,
         user_id,
         key,
         fingerprint,
@@ -535,7 +540,7 @@ def list_history(
     )
 
 
-def _find_generation(brand_id, generation_id) -> dict:
+def find_generation(brand_id, generation_id) -> dict:
     result = (
         get_service_client()
         .table("generations")
@@ -555,7 +560,7 @@ def get_generation(
 ) -> GenerationDetailResponse:
     """A finished Generation of an owned brand; in-flight ones are not found."""
     brand = get_owned_brand(user_id, brand_id, for_agent=for_agent)
-    row = _find_generation(brand_id, generation_id)
+    row = find_generation(brand_id, generation_id)
     if row["status"] not in _TERMINAL_STATUSES:
         raise _generation_not_found()
     ensure_preview(row)
@@ -583,7 +588,7 @@ def delete_generation(user_id: str, brand_id, generation_id) -> None:
     """Delete a Generation of an owned brand and its stored image."""
     get_owned_brand(user_id, brand_id)
     client = get_service_client()
-    row = _find_generation(brand_id, generation_id)
+    row = find_generation(brand_id, generation_id)
 
     image_path = row.get("image_path")
     private_paths = [p for p in (image_path, row.get("preview_path")) if p]

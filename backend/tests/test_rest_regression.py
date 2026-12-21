@@ -376,8 +376,8 @@ def test_generate_unexpected_provider_exception_is_classified(api, db, monkeypat
 
     resp = _generate(api)
 
-    _error(resp, 502, "NETWORK", "Could not reach the provider. Please check your connection and try again.")
-    assert _new_generation(db)["error_code"] == "NETWORK"
+    _error(resp, 502, "PROVIDER_OUTCOME_UNKNOWN", "You may have been charged. Confirm before trying again.")
+    assert _new_generation(db)["error_code"] == "PROVIDER_OUTCOME_UNKNOWN"
 
 
 def test_generate_timeout_is_502_timeout(api, db, monkeypatch):
@@ -388,7 +388,7 @@ def test_generate_timeout_is_502_timeout(api, db, monkeypatch):
 
     resp = _generate(api)
 
-    _error(resp, 502, "TIMEOUT", "The request took too long to complete. Please try again.")
+    _error(resp, 502, "PROVIDER_OUTCOME_UNKNOWN", "You may have been charged. Confirm before trying again.")
     assert _new_generation(db)["status"] == "failed"
 
 

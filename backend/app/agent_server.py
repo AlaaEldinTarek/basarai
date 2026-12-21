@@ -11,6 +11,7 @@ from fastapi.encoders import jsonable_encoder
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
+from pydantic import ValidationError as InputError
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -18,7 +19,8 @@ from starlette.routing import Route
 
 from app.config import settings
 from app.models.generation import LogoModeEnum, PlatformPresetEnum, ProviderEnum
-from app.services import agent_jobs, agent_reads, brands, connections
+from app.routers import agent_connections
+from app.services import agent_generations, agent_reads, brands, connections
 from app.services.errors import NotFoundError, ServiceError
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
@@ -44,13 +46,17 @@ def failure(code, message, retryable=False, **extra):
 async def invoke(ctx, name, handler, **kwargs):
     started = monotonic()
     conn = ctx.request_context.request.state.agent
-    result = await execute_tool(ctx, name, handler, **kwargs)
+    request_id = str(uuid4())
+    result = await execute_tool(ctx, name, handler, request_id=request_id, **kwargs)
+    if result.isError and result.structuredContent is not None:
+        result.structuredContent["request_id"] = request_id
+        result.content.append(TextContent(type="text", text="Request ID " + request_id))
     data = result.structuredContent or {}
     logging.getLogger(__name__).info(
         json.dumps(
             {
                 "event": "mcp.tool_call",
-                "request_id": str(uuid4()),
+                "request_id": request_id,
                 "tool": name,
                 "connection_id": conn["id"],
                 "user_id": conn["user_id"],
@@ -67,7 +73,7 @@ async def invoke(ctx, name, handler, **kwargs):
     return result
 
 
-async def execute_tool(ctx, name, handler, **kwargs):
+async def execute_tool(ctx, name, handler, request_id, **kwargs):
     conn = ctx.request_context.request.state.agent
     if PERMISSIONS[name] not in conn["scopes"]:
         return failure("INSUFFICIENT_SCOPE", "Permission required")
@@ -89,7 +95,10 @@ async def execute_tool(ctx, name, handler, **kwargs):
         if name == "generate_image" and body.get("status") == "failed":
             return failure(
                 body.get("error_code") or "GENERATION_FAILED",
-                "Generation failed.",
+                body["error_message"]
+                if body.get("error_code") == "CANCELLED_BEFORE_DISPATCH"
+                else "Generation failed.",
+                idempotency_replay=body.get("idempotency_replay", False),
                 generation_id=body["id"],
             )
         content = [TextContent(type="text", text=json.dumps(body, ensure_ascii=False))]
@@ -107,16 +116,19 @@ async def execute_tool(ctx, name, handler, **kwargs):
         return CallToolResult(structuredContent=body, content=content)
     except NotFoundError:
         return failure("NOT_FOUND", "Not found")
-    except agent_jobs.RateLimited as e:
+    except agent_generations.RateLimited as e:
         return failure(
             e.code, e.message, True, retry_after_seconds=e.retry_after_seconds
         )
     except ServiceError as e:
         return failure(e.code, e.message, e.status_code >= 500)
-    except (ValueError, TypeError):
+    except InputError:
         return failure("VALIDATION_ERROR", "Invalid arguments")
-    except Exception:
-        return failure("SERVICE_UNAVAILABLE", "Service unavailable", True)
+    except Exception as exc:
+        logging.getLogger(__name__).error(
+            "mcp.tool_error request_id=%s type=%s", request_id, type(exc).__name__
+        )
+        return failure("INTERNAL_ERROR", "Unexpected tool error")
 
 
 def register(server):
@@ -208,7 +220,7 @@ def register(server):
             return await invoke(
                 ctx,
                 "generate_image",
-                agent_jobs.enqueue,
+                agent_generations.enqueue,
                 brand_id=brand_id,
                 idempotency_key=idempotency_key,
                 prompt=prompt,
@@ -268,7 +280,9 @@ class Endpoint:
                 if isinstance(params, dict):
                     try:
                         await run_in_threadpool(
-                            connections.identify, conn, params.get("clientInfo")
+                            connections.record_client_version,
+                            conn,
+                            params.get("clientInfo"),
                         )
                     except Exception:
                         return await reject(503, "temporarily_unavailable")
@@ -299,7 +313,7 @@ class Endpoint:
 
 
 def install(app: FastAPI):
-    app.include_router(connections.router)
+    app.include_router(agent_connections.router)
     if not settings.MCP_ENABLED:
         return
     resource = settings.MCP_RESOURCE_URL
@@ -309,7 +323,7 @@ def install(app: FastAPI):
         json_response=True,
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
-            allowed_hosts=[urlsplit(resource).netloc, "127.0.0.1:8000"],
+            allowed_hosts=[urlsplit(resource).netloc, f"127.0.0.1:{settings.PORT}"],
             allowed_origins=[resource.removesuffix("/mcp")],
         ),
     )

@@ -2,7 +2,7 @@ name: Backend
 
 on:
   pull_request:
-    branches: [master]
+    branches: [master, mcp-integration]
     paths:
       - "backend/**"
       - "supabase/migrations/**"

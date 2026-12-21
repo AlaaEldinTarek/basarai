@@ -434,3 +434,10 @@ def test_requests_whose_generation_vanished_are_finished_by_the_sweep(db):
 
     assert closed >= 1
     assert _request_state(db, generation_id) == "failed"
+
+
+def test_web_requests_exempt_from_agent_allowance(db):
+    user, brand = _user_and_brand(db)
+    _enqueue(db, user, brand)
+    usage = db.execute("select agent_allowance(%s,2,20,100)", (user,)).fetchone()[0]
+    assert (usage["running"], usage["hourly_remaining"], usage["daily_remaining"]) == (0, 20, 100)

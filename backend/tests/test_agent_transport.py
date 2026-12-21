@@ -32,7 +32,7 @@ def transport(monkeypatch):
     monkeypatch.setattr(settings, "MCP_ENABLED", True)
     monkeypatch.setattr(settings, "MCP_RESOURCE_URL", URL)
     monkeypatch.setattr(
-        agent_server.agent_jobs,
+        agent_server.agent_generations,
         "allowance",
         lambda user: {"retry_after_seconds": 0, "running": 0},
     )
@@ -120,6 +120,8 @@ def test_default_off(client):
     [
         "none",
         "after_marker",
+        "withdraw",
+        "missing_key",
         "upload_retry",
         "delete_during_call",
         "delete_during_upload",
@@ -127,6 +129,15 @@ def test_default_off(client):
 )
 def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_worker):
     worker = inline_generation_worker
+    from app.services import generation_queue
+
+    wakes = []
+
+    async def wake():
+        wakes.append(1)
+
+    generation_queue.set_enqueue_listener(wake)
+    approved = True
     client, fake = transport
     monkeypatch.setattr(settings, "MCP_GENERATION_WAIT_SECONDS", 0)
     monkeypatch.setattr(
@@ -136,7 +147,7 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
             "id": "test",
             "user_id": "mine",
             "scopes": data["scopes"],
-            "spending_approved": True,
+            "spending_approved": approved,
         },
     )
     fake.tables["provider_keys"] = [
@@ -150,8 +161,17 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
     ]
     fake.secrets["secret"] = "fake"
 
+    fake.tables["agent_connections"] = [
+        {
+            "id": "test",
+            "user_id": "mine",
+            "spending_approved": True,
+            "scopes": ["generations:read", "generations:write"],
+        }
+    ]
+
     def reserve(**params):
-        return fake._reserve_generation_request(
+        row = fake._reserve_generation_request(
             {
                 "p_user_id": "mine",
                 "p_brand_id": B,
@@ -161,6 +181,8 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
                 **{"p_" + k: v for k, v in params["p_input"].items()},
             }
         )[0]
+        fake.tables["generation_requests"][0]["agent_connection_id"] = "test"
+        return row
 
     monkeypatch.setattr(fake, "_rpc_reserve_agent_generation", reserve, raising=False)
 
@@ -204,6 +226,22 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
 
     assert send()["status"] == "pending"
     assert send()["idempotency_replay"] and not calls
+    assert wakes == [1]
+    if fault == "missing_key":
+        fake.tables["provider_keys"].clear()
+        asyncio.run(worker.run_once())
+        assert send()["message"] == "NO_ACTIVE_KEY"
+        assert fake.tables["generation_requests"][0]["refunded_at"] and not calls
+        return
+    if fault == "withdraw":
+        approved = False
+        fake.tables["agent_connections"][0]["spending_approved"] = False
+        asyncio.run(worker.run_once())
+        result = send()
+        assert result["code"] == "CANCELLED_BEFORE_DISPATCH"
+        assert result["message"] == "Agent permission withdrawn"
+        assert result["idempotency_replay"] and not calls
+        return
     if fault == "after_marker":
         with pytest.raises(SimulatedCrash):
             asyncio.run(worker.run_once())
@@ -241,9 +279,13 @@ def test_paid_auth_and_poll(transport, monkeypatch, caplog):
     )
     monkeypatch.setattr(settings, "MCP_GENERATION_WAIT_SECONDS", 0)
     gid = str(uuid4())
-    monkeypatch.setattr(agent_server.agent_jobs, "reserve", lambda *a: (gid, True))
     monkeypatch.setattr(
-        agent_server.agent_jobs, "poll", lambda *a: {"id": gid, "status": "processing"}
+        agent_server.agent_generations, "reserve", lambda *a: (gid, True)
+    )
+    monkeypatch.setattr(
+        agent_server.agent_generations,
+        "poll",
+        lambda *a: {"id": gid, "status": "processing"},
     )
     assert call(c, "generate_image", both, **inputs).json()["result"][
         "structuredContent"
@@ -255,7 +297,7 @@ def test_paid_auth_and_poll(transport, monkeypatch, caplog):
         and "intent" not in str(logs)
     )
     monkeypatch.setattr(
-        agent_server.agent_jobs,
+        agent_server.agent_generations,
         "poll",
         lambda *a: {
             "id": gid,
@@ -394,4 +436,70 @@ def test_history(transport):
     )
     result = run("get_generation", generation_id=identifier)
     assert result["content"][-1]["type"] == "image", result
-    assert all(ttl == 86400 for _, _, ttl in fake.signed_urls)
+    rows[-1]["preview_path"] = None
+    image = io.BytesIO()
+    Image.new("RGB", (20, 20)).save(image, format="PNG")
+    bucket = fake.bucket("brand-generations")
+    bucket[stem + ".png"] = image.getvalue()
+    del bucket[stem + ".preview.jpg"]
+    assert (
+        run("get_generation", generation_id=identifier)["content"][-1]["type"]
+        == "image"
+    )
+    assert rows[-1]["preview_path"] in bucket
+    assert fake.signed_urls and all(ttl == 86400 for _, _, ttl in fake.signed_urls)
+
+
+def test_unexpected_error_correlates_without_leaking(transport, monkeypatch, caplog):
+    def fail(*args, **kwargs):
+        raise TypeError("private contents")
+
+    monkeypatch.setattr(agent_server.brands, "list_brands", fail)
+    response = call(transport[0]).json()["result"]["structuredContent"]
+    assert response["code"] == "INTERNAL_ERROR"
+    assert response["request_id"] in caplog.text
+    assert "private contents" not in caplog.text + str(response)
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_options_follow_rest_validation(transport, monkeypatch, active):
+    from app.services import generations
+    from app.services.errors import ValidationError
+
+    client, fake = transport
+    monkeypatch.setattr(
+        connections,
+        "touch",
+        lambda d: {
+            "id": "test",
+            "user_id": "mine",
+            "scopes": d["scopes"],
+            "spending_approved": True,
+        },
+    )
+    fake.tables["provider_keys"] = [
+        {
+            "brand_id": B,
+            "is_active": active,
+            "provider": "openai",
+            "vault_secret_id": "key",
+        }
+    ]
+    data = call(
+        client,
+        "list_generation_options",
+        "brands:read,generations:read,generations:write",
+        brand_id=B,
+    ).json()["result"]["structuredContent"]
+    try:
+        generations.validate_generation_request(
+            fake.tables["brands"][0],
+            provider="openai",
+            platform_preset="instagram_post",
+            logo_mode="none",
+        )
+    except ValidationError as exc:
+        assert exc.code in data["blocking_reasons"]
+        assert not data["can_generate"] and not active
+    else:
+        assert data["can_generate"] and active

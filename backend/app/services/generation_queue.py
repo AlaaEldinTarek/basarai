@@ -19,7 +19,7 @@ _enqueue_listener: Callable[[], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True)
-class Job:
+class ClaimedGeneration:
     """A claimed Generation and the lease the worker holds on it."""
 
     id: str
@@ -41,7 +41,7 @@ def claim(
     concurrency: int,
     web_reserved_slots: int,
     agent_max_wait_seconds: int,
-) -> Job | None:
+) -> ClaimedGeneration | None:
     rows = _rpc(
         "claim_generation",
         {
@@ -55,7 +55,7 @@ def claim(
     if not rows:
         return None
     row = rows[0]
-    return Job(
+    return ClaimedGeneration(
         id=str(row["id"]),
         lease_id=str(row["lease_id"]),
         brand_id=str(row["brand_id"]),
@@ -65,7 +65,7 @@ def claim(
     )
 
 
-def heartbeat(job: Job, lease_seconds: int) -> bool:
+def heartbeat(job: ClaimedGeneration, lease_seconds: int) -> bool:
     return bool(
         _rpc(
             "heartbeat_generation",
@@ -74,14 +74,14 @@ def heartbeat(job: Job, lease_seconds: int) -> bool:
     )
 
 
-def mark_dispatched(job: Job) -> bool:
+def mark_dispatched(job: ClaimedGeneration) -> bool:
     """Commit the dispatch marker; False if the lease is no longer ours."""
     return bool(
         _rpc("mark_generation_dispatched", {"p_generation_id": job.id, "p_lease_id": job.lease_id})
     )
 
 
-def complete(job: Job, *, image_path: str, preview_path: str | None, provider_request_id: str | None) -> bool:
+def complete(job: ClaimedGeneration, *, image_path: str, preview_path: str | None, provider_request_id: str | None) -> bool:
     """Succeed the job; False if the lease was lost or the Generation is gone."""
     return bool(
         _rpc(
@@ -97,7 +97,7 @@ def complete(job: Job, *, image_path: str, preview_path: str | None, provider_re
     )
 
 
-def fail(job: Job, code: str, message: str) -> bool:
+def fail(job: ClaimedGeneration, code: str, message: str, request_id: str | None = None) -> bool:
     return bool(
         _rpc(
             "fail_generation",
@@ -106,6 +106,7 @@ def fail(job: Job, code: str, message: str) -> bool:
                 "p_lease_id": job.lease_id,
                 "p_error_code": code,
                 "p_error_message": message,
+                "p_provider_request_id": request_id,
             },
         )
     )
@@ -142,7 +143,7 @@ async def notify_enqueued() -> None:
         await _enqueue_listener()
 
 
-def _fetch(generation_id) -> dict | None:
+def fetch_generation(generation_id) -> dict | None:
     result = (
         get_service_client()
         .table("generations")
@@ -162,7 +163,7 @@ async def wait_for_outcome(generation_id, timeout: float) -> dict | None:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while True:
-        row = _fetch(generation_id)
+        row = await asyncio.to_thread(fetch_generation, generation_id)
         if row is None or row["status"] in TERMINAL_STATUSES:
             return row
         remaining = deadline - loop.time()

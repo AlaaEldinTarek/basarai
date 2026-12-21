@@ -383,3 +383,45 @@ async def test_recovery_and_cancellation_are_logged(db, provider, worker, caplog
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "event=cancel" in text
     assert "event=recover" in text
+
+
+@pytest.mark.asyncio
+async def test_blocking_stages_off_loop_and_uncertain_request_id(db, provider, worker, monkeypatch):
+    from threading import get_ident
+
+    main_thread = get_ident()
+    stages = []
+    for name in ("claim", "_prepare", "_finish", "_sweep"):
+        original = getattr(worker, name)
+        def checked(*args, fn=original, stage=name):
+            stages.append((stage, get_ident()))
+            return fn(*args)
+        monkeypatch.setattr(worker, name, checked)
+    _enqueue()
+    await worker.run_once()
+    await worker.sweep()
+    assert [name for name, _ in stages] == ["claim","_prepare","_finish","_sweep"]
+    assert all(thread != main_thread for _, thread in stages)
+    provider.error = ProviderError("PROVIDER_SERVER_ERROR", "unavailable", "req_500")
+    _enqueue(key="second")
+    await worker.run_once()
+    row = db.tables["generations"][-1]
+    assert row["error_code"] == "PROVIDER_OUTCOME_UNKNOWN"
+    assert row["provider_request_id"] == "req_500"
+
+
+def test_web_wait_expiration_does_not_start_another_generation(db, worker, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "WEB_GENERATION_WAIT_SECONDS", 0.001)
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: User(id=OWNER, email="o@example.com"))
+    client = TestClient(app)
+    for _ in range(2):
+        response = client.post(
+            f"/brands/{BRAND_ID}/generate",
+            json={"prompt": "coffee", "provider": "openai", "platform_preset": "instagram_post"},
+            headers={"Idempotency-Key": "same-web-intent"},
+        )
+        assert response.json()["error"]["code"] == "GENERATION_PENDING"
+    [row] = db.tables["generations"]
+    assert row["status"] == "pending"

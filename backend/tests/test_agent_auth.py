@@ -105,4 +105,7 @@ def test_account_scoping(client, monkeypatch):
     assert [x["id"] for x in client.get(url).json()] == [rows[0]["id"]]
     assert client.delete(url + "/" + rows[1]["id"]).status_code == 404
     assert client.delete(url + "/" + rows[0]["id"]).status_code == 200
-    assert client.get(url).json() == []
+    [blocked] = client.get(url).json()
+    assert blocked["id"] == rows[0]["id"] and blocked["revoked_at"]
+    assert not blocked["spending_approved"]
+    assert client.delete(url + "/" + rows[0]["id"]).json()["error"]["code"] == "CONNECTION_NOT_FOUND"

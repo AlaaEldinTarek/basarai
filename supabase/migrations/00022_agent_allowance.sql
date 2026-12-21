@@ -42,12 +42,15 @@ begin
  if not found then return jsonb_build_object('outcome','NOT_FOUND'); end if;
  select * into c from agent_connections where id=p_connection and user_id=p_user
    and revoked_at is null for share;
- if not found or not c.spending_approved or not c.scopes @> array['generations:write','generations:read'] then
+ if not found or not c.scopes @> array['generations:write','generations:read'] then
    return jsonb_build_object('outcome','SPENDING_NOT_APPROVED');
  end if;
  select * into existing from generation_requests where user_id=p_user and idempotency_key=p_key
   and (finished_at is null or finished_at>=now()-interval '30 days');
  if not found then
+   if not c.spending_approved then
+     return jsonb_build_object('outcome','SPENDING_NOT_APPROVED');
+   end if;
    allowance=agent_allowance(p_user,p_running,p_hour,p_day);
    if (allowance->>'retry_after_seconds')::int>0 then
      return allowance||jsonb_build_object('outcome','RATE_LIMITED');
@@ -69,7 +72,7 @@ returns boolean language plpgsql set search_path=public as $$
 begin
  update generations set status='failed',error_code='CANCELLED_BEFORE_DISPATCH',
    error_message=left(p_reason, 1000), completed_at=now(),lease_id=null,locked_until=null
- where id=p_generation and source='mcp' and status in ('pending','processing')
+ where id=p_generation and source in ('mcp','api') and status in ('pending','processing')
    and dispatched_at is null;
  if not found then return false; end if;
  update generation_requests set refunded_at=now(),finished_at=now(),state='failed'
@@ -100,18 +103,19 @@ create trigger disable_connection after update on agent_connections for each row
  when ((old.revoked_at is null and new.revoked_at is not null) or (old.spending_approved and not new.spending_approved))
  execute function cancel_agent_work();
 
-create function public.refund_deleted_pending() returns trigger language plpgsql set search_path=public as $$
+create function public.close_deleted_pending() returns trigger language plpgsql set search_path=public as $$
 begin
- update generation_requests set refunded_at=now(),finished_at=now(),state='failed'
+ -- Deletion closes the running slot but preserves hourly and daily usage.
+ update generation_requests set finished_at=now(),state='failed'
  where generation_id=old.id and state='pending' and refunded_at is null and agent_connection_id is not null;
  return old;
 end;
 $$;
-create trigger refund_before_delete before delete on generations for each row
- when (old.source='mcp' and old.dispatched_at is null and old.status in ('processing','pending'))
- execute function refund_deleted_pending();
+create trigger close_before_delete before delete on generations for each row
+ when (old.source in ('mcp','api') and old.dispatched_at is null and old.status in ('processing','pending'))
+ execute function close_deleted_pending();
 
 revoke all on function agent_allowance(uuid,int,int,int),reserve_agent_generation(uuid,uuid,text,text,uuid,jsonb,int,int,int),
- cancel_agent_generation(uuid,text),cancel_agent_work(),refund_deleted_pending() from public,anon,authenticated;
+ cancel_agent_generation(uuid,text),cancel_agent_work(),close_deleted_pending() from public,anon,authenticated;
 grant execute on function agent_allowance(uuid,int,int,int),reserve_agent_generation(uuid,uuid,text,text,uuid,jsonb,int,int,int),
  cancel_agent_generation(uuid,text) to service_role;

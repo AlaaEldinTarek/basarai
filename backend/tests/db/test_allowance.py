@@ -134,3 +134,38 @@ def test_rollback_and_permission_withdrawal(db, account):
         ]
         == 20
     )
+
+
+def test_deletion_preserves_usage_and_windows_expire(db, account):
+    user = account[0]
+
+    def usage():
+        return db.execute("select agent_allowance(%s,2,1,1)", (user,)).fetchone()[0]
+
+    gid = reserve(db, account, "delete")["generation_id"]
+    db.execute("delete from generations where id=%s", (gid,))
+    assert usage()["running"] == 0
+    assert usage()["hourly_remaining"] == usage()["daily_remaining"] == 0
+    db.execute(
+        "update generation_requests set created_at=now()-interval '61 minutes' where generation_id=%s",
+        (gid,),
+    )
+    assert usage()["hourly_remaining"] == 1
+    assert usage()["daily_remaining"] == 0
+    db.execute(
+        "update generation_requests set created_at=now()-interval '25 hours' where generation_id=%s",
+        (gid,),
+    )
+    assert usage()["daily_remaining"] == 1
+
+
+def test_spending_withdrawal_allows_only_existing_outcome(db, account):
+    original = reserve(db, account, "paid")
+    db.execute(
+        "update agent_connections set spending_approved=false where id=%s",
+        (account[1],),
+    )
+    replay = reserve(db, account, "paid")
+    assert replay["generation_id"] == original["generation_id"]
+    assert replay["state"] == "failed"
+    assert reserve(db, account, "new")["outcome"] == "SPENDING_NOT_APPROVED"

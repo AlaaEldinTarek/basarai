@@ -8,9 +8,9 @@ from starlette.concurrency import run_in_threadpool
 from app.config import settings
 from app.core.supabase import get_service_client
 from app.models.generation import GenerateRequest
-from app.services import brands, generations
+from app.services import brands, generation_queue, generations
 from app.services import generation_requests as requests
-from app.services.errors import ValidationError, brand_not_found
+from app.services.errors import RateLimited, ValidationError, brand_not_found
 
 
 def limits():
@@ -41,22 +41,9 @@ def blockers(connection):
     return reasons
 
 
-class RateLimited(ValidationError):
-    def __init__(self, seconds):
-        super().__init__(
-            "RATE_LIMITED", "Agent Allowance reached. Wait before retrying."
-        )
-        self.retry_after_seconds = seconds
-
-
 def reserve(conn, brand_id, key, body):
     user = conn["user_id"]
     owned = brands.get_owned_brand(user, brand_id, for_agent=True)
-    reasons = blockers(conn)
-    if reasons:
-        raise ValidationError(
-            reasons[0], "Enable generation permissions in Connected agents."
-        )
     key = requests.validate_key(key)
     inputs = body.model_dump(mode="json")
     fingerprint = requests.fingerprint(brand_id=brand_id, **inputs)
@@ -64,6 +51,11 @@ def reserve(conn, brand_id, key, body):
     if existing:
         requests.raise_if_conflict(existing)
         return existing.generation_id, True
+    reasons = blockers(conn)
+    if reasons:
+        raise ValidationError(
+            reasons[0], "Enable generation permissions in Connected agents."
+        )
     plan = generations.validate_generation_request(
         owned,
         provider=body.provider,
@@ -108,7 +100,7 @@ def reserve(conn, brand_id, key, body):
 
 def poll(user, brand_id, generation_id):
     owned = brands.get_owned_brand(user, brand_id, for_agent=True)
-    row = generations._find_generation(brand_id, generation_id)
+    row = generations.find_generation(brand_id, generation_id)
     if row["status"] in ("pending", "processing"):
         return {
             "id": str(generation_id),
@@ -125,6 +117,8 @@ async def enqueue(conn, brand_id, idempotency_key, include_preview, **inputs):
     gid, replay = await run_in_threadpool(
         reserve, conn, brand_id, idempotency_key, body
     )
+    if not replay:
+        await generation_queue.notify_enqueued()
     deadline = monotonic() + settings.MCP_GENERATION_WAIT_SECONDS
     while True:
         result = await run_in_threadpool(poll, conn["user_id"], brand_id, gid)

@@ -428,10 +428,39 @@ class FakeSupabase:
         g["locked_until"] = _iso(_now() + timedelta(seconds=p_lease_seconds))
         return True
 
+    def _rpc_cancel_agent_claim(self, p_generation_id, p_lease_id, p_reason):
+        row = self._held(p_generation_id, p_lease_id)
+        if not row or row.get("dispatched_at") or _ts(row["locked_until"]) <= _now():
+            return False
+        if row["source"] not in ("mcp", "api"):
+            return False
+        self._rpc_fail_generation(p_generation_id, p_lease_id, "CANCELLED_BEFORE_DISPATCH", p_reason)
+        for req in self.tables["generation_requests"]:
+            if req["generation_id"] == p_generation_id:
+                req["refunded_at"] = _iso(_now())
+        return True
+
     def _rpc_mark_generation_dispatched(self, p_generation_id, p_lease_id):
         g = self._held(p_generation_id, p_lease_id)
         if g is None or g.get("dispatched_at") is not None or _ts(g["locked_until"]) <= _now():
             return False
+        if g.get("source") in ("mcp", "api"):
+            req = next(r for r in self.tables["generation_requests"] if r["generation_id"] == g["id"])
+            brand = next((b for b in self.tables["brands"] if b["id"] == g["brand_id"]), {})
+            conn = next((c for c in self.tables.get("agent_connections", []) if c["id"] == req.get("agent_connection_id")), {})
+            reason = None
+            if not brand.get("agent_access_enabled") or brand.get("owner_user_id") != req["user_id"]:
+                reason = "Brand unavailable"
+            elif (conn.get("user_id") != req["user_id"] or conn.get("revoked_at") or not conn.get("spending_approved")
+                  or not {"generations:read","generations:write"}.issubset(conn.get("scopes", []))):
+                reason = "Agent permission withdrawn"
+            elif g["logo_mode"] in ("watermark", "both") and not brand.get("logo_path"):
+                reason = "Logo unavailable"
+            elif not any(k["brand_id"] == g["brand_id"] and k["provider"] == g["provider"] and k["is_active"] for k in self.tables["provider_keys"]):
+                reason = "No active Provider Key"
+            if reason:
+                self._rpc_cancel_agent_claim(g["id"], p_lease_id, reason)
+                return False
         g["dispatched_at"] = _iso(_now())
         return True
 
@@ -460,11 +489,11 @@ class FakeSupabase:
             "succeeded",
         )
 
-    def _rpc_fail_generation(self, p_generation_id, p_lease_id, p_error_code, p_error_message):
+    def _rpc_fail_generation(self, p_generation_id, p_lease_id, p_error_code, p_error_message, p_provider_request_id=None):
         return self._settle(
             p_generation_id,
             p_lease_id,
-            {"status": "failed", "error_code": p_error_code, "error_message": (p_error_message or "")[:1000]},
+            {"status": "failed", "provider_request_id": p_provider_request_id, "error_code": p_error_code, "error_message": (p_error_message or "")[:1000]},
             "failed",
         )
 

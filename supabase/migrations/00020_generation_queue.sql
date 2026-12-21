@@ -222,7 +222,8 @@ CREATE FUNCTION public.fail_generation(
   p_generation_id UUID,
   p_lease_id UUID,
   p_error_code TEXT,
-  p_error_message TEXT
+  p_error_message TEXT,
+  p_provider_request_id TEXT DEFAULT NULL
 )
 RETURNS BOOLEAN
 LANGUAGE plpgsql
@@ -233,6 +234,7 @@ BEGIN
   UPDATE generations
   SET status = 'failed',
       error_code = p_error_code,
+      provider_request_id = p_provider_request_id,
       error_message = LEFT(COALESCE(p_error_message, ''), 1000),
       completed_at = NOW(),
       lease_id = NULL,
@@ -358,7 +360,7 @@ REVOKE ALL ON FUNCTION public.claim_generation(TEXT, INTEGER, INTEGER, INTEGER, 
 REVOKE ALL ON FUNCTION public.heartbeat_generation(UUID, UUID, INTEGER) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mark_generation_dispatched(UUID, UUID) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.complete_generation(UUID, UUID, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.fail_generation(UUID, UUID, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.fail_generation(UUID, UUID, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.recover_expired_generations(INTEGER) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.cancel_brand_generations(UUID) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.close_orphaned_generation_requests() FROM PUBLIC, anon, authenticated;
@@ -367,7 +369,7 @@ GRANT EXECUTE ON FUNCTION public.claim_generation(TEXT, INTEGER, INTEGER, INTEGE
 GRANT EXECUTE ON FUNCTION public.heartbeat_generation(UUID, UUID, INTEGER) TO service_role;
 GRANT EXECUTE ON FUNCTION public.mark_generation_dispatched(UUID, UUID) TO service_role;
 GRANT EXECUTE ON FUNCTION public.complete_generation(UUID, UUID, TEXT, TEXT, TEXT) TO service_role;
-GRANT EXECUTE ON FUNCTION public.fail_generation(UUID, UUID, TEXT, TEXT) TO service_role;
+GRANT EXECUTE ON FUNCTION public.fail_generation(UUID, UUID, TEXT, TEXT, TEXT) TO service_role;
 GRANT EXECUTE ON FUNCTION public.recover_expired_generations(INTEGER) TO service_role;
 GRANT EXECUTE ON FUNCTION public.cancel_brand_generations(UUID) TO service_role;
 GRANT EXECUTE ON FUNCTION public.close_orphaned_generation_requests() TO service_role;

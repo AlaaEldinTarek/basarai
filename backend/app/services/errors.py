@@ -38,3 +38,19 @@ class InternalError(ServiceError):
 
 def brand_not_found() -> NotFoundError:
     return NotFoundError("BRAND_NOT_FOUND", "Brand not found")
+
+
+class ForbiddenError(ServiceError):
+    status_code = 403
+
+
+class Unavailable(Exception):
+    """Clerk verification is temporarily unavailable."""
+
+
+class RateLimited(ValidationError):
+    def __init__(self, seconds):
+        super().__init__(
+            "RATE_LIMITED", "Agent Allowance reached. Wait before retrying."
+        )
+        self.retry_after_seconds = seconds

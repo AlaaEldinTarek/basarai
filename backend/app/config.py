@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     GENERATION_SWEEP_SECONDS: int = Field(default=60, ge=5)
     GENERATION_POLL_SECONDS: float = Field(default=2.0, gt=0)
     AGENT_MAX_WAIT_SECONDS: int = Field(default=60, ge=0)
-    WEB_GENERATION_WAIT_SECONDS: float = Field(default=280.0, gt=0)
+    WEB_GENERATION_WAIT_SECONDS: float = Field(default=120.0, gt=0)
     GENERATION_SHUTDOWN_GRACE_SECONDS: float = Field(default=25.0, ge=0)
 
     model_config = SettingsConfigDict(
