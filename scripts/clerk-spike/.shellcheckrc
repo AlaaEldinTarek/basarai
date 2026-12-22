@@ -1,0 +1,3 @@
+# Stages are called through the STAGES array (SC2329), and the shared wizard
+# library writes "$e[" for Readline prompt markers, not an array (SC1087).
+disable=SC2329,SC1087

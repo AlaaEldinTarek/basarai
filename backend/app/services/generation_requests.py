@@ -1,0 +1,158 @@
+"""Generation Requests: one idempotency record per intentional Generation (ADR 0004).
+
+A request is keyed by (user, idempotency key) and holds a fingerprint of the
+inputs, never the prompt. It outlives its Generation and that Generation's
+Brand, so a replay can never recreate work. Final requests are kept for
+``RETENTION_DAYS`` after they finish; unfinished ones are never purged.
+"""
+
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from enum import Enum
+
+from app.core.supabase import get_service_client
+from app.services.errors import ConflictError, ValidationError
+
+RETENTION_DAYS = 30
+MAX_KEY_LENGTH = 255
+
+RESERVED = "reserved"
+REPLAY = "replay"
+CONFLICT = "conflict"
+
+
+@dataclass(frozen=True)
+class Reservation:
+    outcome: str
+    request_id: str
+    generation_id: str
+    state: str
+
+
+def _plain(value) -> str:
+    return value.value if isinstance(value, Enum) else str(value)
+
+
+def validate_key(key: str) -> str:
+    if not key or len(key) > MAX_KEY_LENGTH or not key.isprintable():
+        raise ValidationError(
+            "VALIDATION_ERROR",
+            f"Idempotency key must be 1 to {MAX_KEY_LENGTH} printable characters",
+        )
+    return key
+
+
+def fingerprint(*, brand_id, prompt: str, provider, platform_preset, logo_mode) -> str:
+    """SHA-256 of the canonical inputs that define one intentional Generation."""
+    canonical = json.dumps(
+        {
+            "brand_id": _plain(brand_id),
+            "prompt": prompt,
+            "provider": _plain(provider),
+            "platform_preset": _plain(platform_preset),
+            "logo_mode": _plain(logo_mode),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _within_window(row: dict) -> bool:
+    finished_at = row.get("finished_at")
+    if finished_at is None:
+        return True
+    if isinstance(finished_at, str):
+        finished_at = datetime.fromisoformat(finished_at)
+    return finished_at >= datetime.now(UTC) - timedelta(days=RETENTION_DAYS)
+
+
+def find(user_id: str, key: str, fingerprint_: str) -> Reservation | None:
+    """The live request for this key, as a replay or conflict; None if there is none."""
+    result = (
+        get_service_client()
+        .table("generation_requests")
+        .select("id, fingerprint, generation_id, state, finished_at")
+        .eq("user_id", str(user_id))
+        .eq("idempotency_key", key)
+        .maybe_single()
+        .execute()
+    )
+    if result is None or result.data is None or not _within_window(result.data):
+        return None
+    row = result.data
+    return Reservation(
+        outcome=REPLAY if row["fingerprint"] == fingerprint_ else CONFLICT,
+        request_id=row["id"],
+        generation_id=row["generation_id"],
+        state=row["state"],
+    )
+
+
+def reserve(
+    user_id: str,
+    key: str,
+    fingerprint_: str,
+    *,
+    brand_id,
+    prompt: str,
+    provider: str,
+    model: str,
+    platform_preset: str,
+    width: int,
+    height: int,
+    logo_mode: str,
+    source: str,
+    client_name: str | None,
+    client_version: str | None,
+) -> Reservation:
+    """Atomically reserve the key and create its pending Generation, or report the existing request."""
+    rows = (
+        get_service_client()
+        .rpc(
+            "reserve_generation_request",
+            {
+                "p_user_id": str(user_id),
+                "p_idempotency_key": key,
+                "p_fingerprint": fingerprint_,
+                "p_brand_id": str(brand_id),
+                "p_prompt": prompt,
+                "p_provider": provider,
+                "p_model": model,
+                "p_platform_preset": platform_preset,
+                "p_width": width,
+                "p_height": height,
+                "p_logo_mode": logo_mode,
+                "p_source": source,
+                "p_client_name": client_name,
+                "p_client_version": client_version,
+            },
+        )
+        .execute()
+        .data
+    )
+    row = rows[0]
+    return Reservation(
+        outcome=row["outcome"],
+        request_id=row["request_id"],
+        generation_id=row["generation_id"],
+        state=row["state"],
+    )
+
+
+def raise_if_conflict(reservation: Reservation) -> None:
+    if reservation.outcome == CONFLICT:
+        raise ConflictError(
+            "IDEMPOTENCY_CONFLICT",
+            "This idempotency key was already used with different inputs. Use a new key for a new Generation.",
+        )
+
+
+def finish(request_id: str, state: str) -> None:
+    """Mark a request final (``succeeded`` or ``failed``), starting its retention window."""
+    get_service_client().table("generation_requests").update(
+        {"state": state, "finished_at": datetime.now(UTC).isoformat()}
+    ).eq("id", str(request_id)).execute()

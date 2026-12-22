@@ -40,6 +40,18 @@ export function AdminStatsCards({ stats }: AdminStatsCardsProps) {
         <StatCard label="Completed brand kits" value={stats.brand_kits_complete} />
         <StatCard label="Active provider keys" value={stats.active_provider_keys} />
       </div>
+      <h2 className="mt-3 font-semibold">Generation sources</h2>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <StatCard label="Web" value={stats.generations_by_source.web} />
+        <StatCard label="MCP" value={stats.generations_by_source.mcp} />
+        <StatCard label="API" value={stats.generations_by_source.api} />
+        <StatCard label="Unknown" value={stats.generations_by_source.unknown} />
+      </div>
+      <div className="grid gap-3 sm:grid-cols-3">
+        <StatCard label="Active agent connections" value={stats.active_connections} />
+        <StatCard label="Failed agent generations" value={stats.failed_agent_generations} />
+        <StatCard label="Uncertain outcomes" value={stats.uncertain_outcomes} />
+      </div>
     </div>
   )
 }

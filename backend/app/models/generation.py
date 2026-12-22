@@ -24,6 +24,15 @@ class GenerationStatusEnum(str, Enum):
     failed = "failed"
 
 
+class GenerationSourceEnum(str, Enum):
+    """Where a Generation was requested from; set by the server, never the caller."""
+
+    web = "web"
+    mcp = "mcp"
+    api = "api"
+    unknown = "unknown"
+
+
 class PlatformPresetEnum(str, Enum):
     instagram_post = "instagram_post"
     instagram_story = "instagram_story"
@@ -91,6 +100,7 @@ class GenerationHistoryItem(BaseModel):
     logo_mode: LogoModeEnum
     status: GenerationHistoryStatusEnum
     image_url: str | None
+    preview_url: str | None = None
     error_message: str | None
     created_at: datetime
     completed_at: datetime | None
@@ -114,6 +124,7 @@ class GenerationDetailResponse(BaseModel):
     status: GenerationHistoryStatusEnum
     provider_request_id: str | None
     image_url: str | None
+    preview_url: str | None = None
     download_filename: str | None
     error_code: str | None
     error_message: str | None
