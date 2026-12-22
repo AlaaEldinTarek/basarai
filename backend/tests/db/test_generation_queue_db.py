@@ -16,6 +16,10 @@ def _user_and_brand(db):
         "INSERT INTO brands (owner_user_id, name) VALUES (%s, %s) RETURNING id",
         (user_id, f"Brand {uuid4().hex[:8]}"),
     ).fetchone()[0]
+    db.execute(
+        "insert into provider_keys(brand_id,provider,vault_secret_id) values (%s,'openai',gen_random_uuid())",
+        (brand_id,),
+    )
     return user_id, brand_id
 
 
@@ -70,8 +74,11 @@ def _request_state(db, generation_id):
 
 
 def _dispatch(conn, job):
+    key = conn.execute(
+        "SELECT id,vault_secret_id FROM provider_keys WHERE brand_id=%s AND is_active", (job["brand_id"],)
+    ).fetchone() or (None,None)
     return conn.execute(
-        "SELECT mark_generation_dispatched(%s, %s)", (job["id"], job["lease_id"])
+        "SELECT mark_generation_dispatched(%s, %s, %s, %s)", (job["id"], job["lease_id"], *key)
     ).fetchone()[0]
 
 
@@ -441,3 +448,33 @@ def test_web_requests_exempt_from_agent_allowance(db):
     _enqueue(db, user, brand)
     usage = db.execute("select agent_allowance(%s,2,20,100)", (user,)).fetchone()[0]
     assert (usage["running"], usage["hourly_remaining"], usage["daily_remaining"]) == (0, 20, 100)
+
+
+def test_legacy_pending_row_is_never_dispatched_by_queue(db):
+    _clear_queue(db)
+    user, brand = _user_and_brand(db)
+    legacy = _enqueue(db, user, brand)
+    db.execute("delete from generation_requests where generation_id=%s", (legacy,))
+    db.execute("update generations set source='unknown' where id=%s", (legacy,))
+    queued = _enqueue(db, user, brand)
+    assert _claim(db)["id"] == queued
+    assert _claim(db) is None
+    assert _generation(db, legacy)["status"] == "pending"
+
+
+def test_rotation_between_preparation_and_dispatch_requires_fresh_claim(db):
+    _clear_queue(db)
+    user, brand = _user_and_brand(db)
+    gid = _enqueue(db, user, brand)
+    claim = _claim(db)
+    key, old_secret = db.execute(
+        "select id,vault_secret_id from provider_keys where brand_id=%s", (brand,)
+    ).fetchone()
+    db.execute("update provider_keys set vault_secret_id=gen_random_uuid() where id=%s", (key,))
+    assert not db.execute(
+        "select mark_generation_dispatched(%s,%s,%s,%s)", (gid,claim["lease_id"],key,old_secret)
+    ).fetchone()[0]
+    assert _generation(db,gid)["dispatched_at"] is None
+    fresh = _claim(db)
+    assert fresh["id"] == gid and fresh["lease_id"] != claim["lease_id"]
+    assert _dispatch(db,fresh)

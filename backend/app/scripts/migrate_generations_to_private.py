@@ -102,6 +102,11 @@ def migrate(
     copy_only: bool = False,
     page_size: int = PAGE_SIZE,
 ) -> MigrationReport:
+    if not public_bucket.strip() or not private_bucket.strip() or public_bucket.strip() == private_bucket.strip():
+        raise ValueError("Source and destination must be distinct, nonempty buckets")
+    destination = client.storage.get_bucket(private_bucket)
+    if destination.id != private_bucket or destination.public is not False:
+        raise ValueError("Generation destination must be a verified private bucket")
     public = client.storage.from_(public_bucket)
     private = client.storage.from_(private_bucket)
     report = MigrationReport()
@@ -138,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
         report.moved, report.copied_only, report.already_private,
         len(report.missing), len(report.failed),
     )
-    return 1 if report.failed else 0
+    return 1 if report.failed or report.missing else 0
 
 
 if __name__ == "__main__":

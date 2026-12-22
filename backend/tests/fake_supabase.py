@@ -133,6 +133,9 @@ class _Storage:
     def __init__(self, store: "FakeSupabase"):
         self._store = store
 
+    def get_bucket(self, bucket):
+        return SimpleNamespace(id=bucket, public=bucket != "brand-generations")
+
     def from_(self, bucket):
         return _Bucket(self._store, bucket)
 
@@ -440,7 +443,7 @@ class FakeSupabase:
                 req["refunded_at"] = _iso(_now())
         return True
 
-    def _rpc_mark_generation_dispatched(self, p_generation_id, p_lease_id):
+    def _rpc_mark_generation_dispatched(self, p_generation_id, p_lease_id, p_key_id, p_vault_secret_id):
         g = self._held(p_generation_id, p_lease_id)
         if g is None or g.get("dispatched_at") is not None or _ts(g["locked_until"]) <= _now():
             return False
@@ -461,6 +464,10 @@ class FakeSupabase:
             if reason:
                 self._rpc_cancel_agent_claim(g["id"], p_lease_id, reason)
                 return False
+        if not any(k["id"] == p_key_id and k["vault_secret_id"] == p_vault_secret_id and k["is_active"]
+                   for k in self.tables["provider_keys"]):
+            g.update(status="pending", lease_id=None, locked_until=None, claimed_by=None)
+            return False
         g["dispatched_at"] = _iso(_now())
         return True
 

@@ -114,3 +114,11 @@ def test_interrupted_run_then_rerun_loses_nothing(fixture_buckets, crash_after):
     assert fixture_buckets.bucket(PRIVATE) == _originals()
     assert fixture_buckets.bucket(PUBLIC) == {LOGO: b"logo"}
     assert report.failed == []
+
+
+@pytest.mark.parametrize("target", [PUBLIC, "other-public", "", " " + PUBLIC])
+def test_unsafe_destination_aborts_before_copy_or_removal(fixture_buckets, target):
+    with pytest.raises(ValueError):
+        migrate(fixture_buckets, public_bucket=PUBLIC, private_bucket=target)
+    assert fixture_buckets.bucket(PUBLIC) == {**_originals(), LOGO: b"logo"}
+    assert not fixture_buckets.bucket(PRIVATE)

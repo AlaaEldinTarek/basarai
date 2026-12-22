@@ -106,13 +106,17 @@ BEGIN
   v_agent_ok := v_total < p_concurrency - p_web_reserved_slots;
   SELECT EXISTS (
     SELECT 1 FROM generations g
-    WHERE g.status = 'pending' AND g.source <> 'web' AND g.created_at < v_aged_cutoff
+    WHERE g.status = 'pending' AND g.source IN ('mcp', 'api') AND g.created_at < v_aged_cutoff
+      AND EXISTS (SELECT 1 FROM generation_requests r WHERE r.generation_id = g.id AND r.state = 'pending')
   ) INTO v_agent_waiting_long;
   v_web_ok := NOT v_agent_waiting_long OR v_web < p_web_reserved_slots OR v_agent_ok;
 
   SELECT g.id INTO v_id
   FROM generations g
   WHERE g.status = 'pending'
+    -- Legacy web processes can insert pending rows after the backfill and
+    -- dispatch them inline. Only reservations made by the queue are eligible.
+    AND EXISTS (SELECT 1 FROM generation_requests r WHERE r.generation_id = g.id AND r.state = 'pending')
     AND ((g.source = 'web' AND v_web_ok) OR (g.source <> 'web' AND v_agent_ok))
   ORDER BY
     CASE

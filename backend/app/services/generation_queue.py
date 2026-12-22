@@ -74,10 +74,18 @@ def heartbeat(job: ClaimedGeneration, lease_seconds: int) -> bool:
     )
 
 
-def mark_dispatched(job: ClaimedGeneration) -> bool:
-    """Commit the dispatch marker; False if the lease is no longer ours."""
+def mark_dispatched(job: ClaimedGeneration, active_key: dict) -> bool:
+    """Allow dispatch only for this live claim and prepared key version."""
     return bool(
-        _rpc("mark_generation_dispatched", {"p_generation_id": job.id, "p_lease_id": job.lease_id})
+        _rpc(
+            "mark_generation_dispatched",
+            {
+                "p_generation_id": job.id,
+                "p_lease_id": job.lease_id,
+                "p_key_id": active_key["id"],
+                "p_vault_secret_id": active_key["vault_secret_id"],
+            },
+        )
     )
 
 

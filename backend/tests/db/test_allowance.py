@@ -36,9 +36,12 @@ def test_dispatch_checks_and_uncertain_outcome(db, account, reason):
         )
     if reason == "logo":
         db.execute("update brands set logo_path=null where id=%s", (brand,))
+    key = db.execute(
+        "select id,vault_secret_id from provider_keys where brand_id=%s", (brand,)
+    ).fetchone() or (None,None)
     actual = db.execute(
-        "select mark_generation_dispatched(%s,%s)",
-        (job, uuid4() if reason == "stale" else lease),
+        "select mark_generation_dispatched(%s,%s,%s,%s)",
+        (job, uuid4() if reason == "stale" else lease, *key),
     ).fetchone()[0]
     assert actual == (reason == "ok")
     if actual:

@@ -321,7 +321,7 @@ class Worker:
         return brand, plan, api_key, full_prompt
 
     def _dispatch(self, job: ClaimedGeneration, plan: GenerationPlan) -> bool:
-        if not generation_queue.mark_dispatched(job):
+        if not generation_queue.mark_dispatched(job, plan.active_key):
             outcome = generation_queue.fetch_generation(job.id)
             if outcome and outcome.get("error_code") == "CANCELLED_BEFORE_DISPATCH":
                 _event("cancel", job.id, step="dispatch")
