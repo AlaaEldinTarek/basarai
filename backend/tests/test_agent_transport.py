@@ -126,6 +126,7 @@ def test_default_off(client):
         "access_off",
         "logo_removed",
         "limited",
+        "infra",
         "upload_retry",
         "delete_during_call",
         "delete_during_upload",
@@ -273,6 +274,28 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
             "NOT_FOUND" if fault == "access_off" else "CANCELLED_BEFORE_DISPATCH"
         )
         assert not asyncio.run(worker.run_once()) and not calls
+        return
+    if fault == "infra":
+        # A transient error during the rechecks neither cancels nor refunds.
+        dispatch = fake._rpc_mark_generation_dispatched
+
+        def unavailable(**params):
+            monkeypatch.setattr(fake, "_rpc_mark_generation_dispatched", dispatch)
+            raise RuntimeError("database unavailable")
+
+        monkeypatch.setattr(fake, "_rpc_mark_generation_dispatched", unavailable)
+        with pytest.raises(RuntimeError):
+            asyncio.run(worker.run_once())
+        assert not generation.get("error_code") and not generation.get("dispatched_at")
+        assert not fake.tables["generation_requests"][0].get("refunded_at")
+        assert send()["status"] in ("pending", "processing") and not calls
+        generation["locked_until"] = "2000-01-01T00:00:00+00:00"
+        asyncio.run(worker.sweep())
+        assert generation["status"] == "pending"
+        asyncio.run(worker.run_once())
+        assert send()["status"] == "succeeded"
+        assert not fake.tables["generation_requests"][0].get("refunded_at")
+        assert not asyncio.run(worker.run_once()) and len(calls) == 1
         return
     if fault == "missing_key":
         fake.tables["provider_keys"].clear()

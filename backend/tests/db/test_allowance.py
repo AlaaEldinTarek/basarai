@@ -6,10 +6,15 @@ import pytest
 from psycopg.types.json import Jsonb
 
 
-@pytest.mark.parametrize("reason", ["key", "scope", "disconnect", "stale", "ok"])
+@pytest.mark.parametrize(
+    "reason", ["key", "scope", "disconnect", "logo", "stale", "ok"]
+)
 def test_dispatch_checks_and_uncertain_outcome(db, account, reason):
     _user, client, brand = account
-    job = UUID(reserve(db, account, "test")["generation_id"])
+    db.execute(
+        "update brands set logo_path='brands/'||id||'/logo.png' where id=%s", (brand,)
+    )
+    job = UUID(reserve(db, account, "test", logo_mode="watermark")["generation_id"])
     lease = uuid4()
     db.execute(
         "update generations set status='processing',lease_id=%s,locked_until=now()+interval '1 minute' where id=%s",
@@ -29,6 +34,8 @@ def test_dispatch_checks_and_uncertain_outcome(db, account, reason):
         db.execute(
             "update agent_connections set revoked_at=now() where id=%s", (client,)
         )
+    if reason == "logo":
+        db.execute("update brands set logo_path=null where id=%s", (brand,))
     actual = db.execute(
         "select mark_generation_dispatched(%s,%s)",
         (job, uuid4() if reason == "stale" else lease),
@@ -74,7 +81,7 @@ def account(db):
     return user, client, brand
 
 
-def reserve(db, account, key, limits=(2, 20, 100)):
+def reserve(db, account, key, limits=(2, 20, 100), logo_mode="none"):
     user, client, brand = account
     params = Jsonb(
         {
@@ -84,7 +91,7 @@ def reserve(db, account, key, limits=(2, 20, 100)):
             "platform_preset": "instagram_post",
             "width": 1080,
             "height": 1080,
-            "logo_mode": "none",
+            "logo_mode": logo_mode,
         }
     )
     return db.execute(
