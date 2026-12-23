@@ -13,6 +13,9 @@ OPENAI_MAX_RATIO = 3.0
 OPENAI_MIN_PIXELS = 655_360
 OPENAI_MAX_PIXELS = 8_294_400
 
+# Models without custom sizes, kept for Generations queued before ADR 0007.
+_OPENAI_FIXED_SIZE_MODELS = frozenset({"gpt-image-2"})
+
 # A requested ratio within 1% of the target is cropped invisibly.
 _RATIO_TOLERANCE = math.log(1.01)
 
@@ -35,15 +38,26 @@ def openai_request_size(width: int, height: int) -> tuple[int, int]:
     OpenAI bills by output tokens.
     """
     ratio = min(max(width / height, 1 / OPENAI_MAX_RATIO), OPENAI_MAX_RATIO)
+    step = OPENAI_SIZE_STEP
     best: tuple[int, int] | None = None
-    for h in range(OPENAI_SIZE_STEP, OPENAI_MAX_EDGE + 1, OPENAI_SIZE_STEP):
-        w = max(OPENAI_SIZE_STEP, round(h * ratio / OPENAI_SIZE_STEP) * OPENAI_SIZE_STEP)
-        if w < width or h < height or not _openai_size_allowed(w, h):
-            continue
-        if abs(math.log((w / h) / ratio)) > _RATIO_TOLERANCE:
-            continue
-        if best is None or w * h < best[0] * best[1]:
-            best = (w, h)
+    for w in range(-(-width // step) * step, OPENAI_MAX_EDGE + 1, step):
+        for h in range(-(-height // step) * step, OPENAI_MAX_EDGE + 1, step):
+            if best is not None and w * h >= best[0] * best[1]:
+                break  # taller only adds pixels
+            if not _openai_size_allowed(w, h):
+                continue
+            if abs(math.log((w / h) / ratio)) <= _RATIO_TOLERANCE:
+                best = (w, h)
     if best is None:
         raise ValueError(f"No OpenAI size covers {width}x{height}")
     return best
+
+
+def openai_size_for(model: str, width: int, height: int) -> str:
+    """The `size` field for an OpenAI request with this model."""
+    if model in _OPENAI_FIXED_SIZE_MODELS:
+        if width == height:
+            return "1024x1024"
+        return "1536x1024" if width > height else "1024x1536"
+    request_width, request_height = openai_request_size(width, height)
+    return f"{request_width}x{request_height}"
