@@ -26,11 +26,7 @@ from app.core.supabase import get_service_client
 from app.core.vault import read_secret
 from app.models.generation import LogoModeEnum, ProviderEnum
 from app.services import generation_queue
-from app.services.error_mapping import (
-    PROVIDER_RATE_LIMIT_UNCERTAIN_MESSAGE,
-    classify_provider_error,
-    provider_rate_limit_is_confirmed_rejection,
-)
+from app.services.error_mapping import classify_dispatched_provider_error
 from app.services.errors import ValidationError
 from app.services.generation_queue import ClaimedGeneration
 from app.services.generations import (
@@ -132,15 +128,8 @@ async def _call_provider(run_blocking, plan: GenerationPlan, api_key: str, full_
             ),
             timeout=PROVIDER_TIMEOUT_SECONDS,
         )
-    except TimeoutError as exc:
-        raise ProviderError(
-            "TIMEOUT",
-            "The request took too long to complete. Please try again.",
-        ) from exc
-    except ProviderError:
-        raise
     except Exception as exc:
-        code, user_msg = classify_provider_error(exc)
+        code, user_msg = classify_dispatched_provider_error(exc, plan.provider.value)
         response = getattr(exc, "response", None)
         status = getattr(response, "status_code", None)
         logger.warning(
@@ -154,11 +143,6 @@ async def _call_provider(run_blocking, plan: GenerationPlan, api_key: str, full_
             code,
             user_msg,
             request_id if isinstance(request_id, str) else None,
-            confirmed_rejection=(
-                code == "PROVIDER_RATE_LIMITED"
-                and plan.provider is ProviderEnum.gemini
-                and provider_rate_limit_is_confirmed_rejection(exc)
-            ),
         ) from exc
 
 
@@ -279,15 +263,7 @@ class Worker:
             try:
                 result = await _call_provider(self._blocking, plan, api_key, full_prompt, job.id)
             except ProviderError as exc:
-                if exc.code in {"TIMEOUT", "NETWORK", "PROVIDER_SERVER_ERROR"}:
-                    await self._blocking(self._fail, job, "PROVIDER_OUTCOME_UNKNOWN", "You may have been charged. Confirm before trying again.", exc.request_id)
-                elif exc.code == "PROVIDER_RATE_LIMITED" and not exc.confirmed_rejection:
-                    await self._blocking(
-                        self._fail, job, "PROVIDER_OUTCOME_UNKNOWN",
-                        PROVIDER_RATE_LIMIT_UNCERTAIN_MESSAGE, exc.request_id,
-                    )
-                else:
-                    await self._blocking(self._fail, job, exc.code, exc.user_message, exc.request_id)
+                await self._blocking(self._fail, job, exc.code, exc.user_message, exc.request_id)
                 return
             await self._blocking(self._finish, job, brand, plan, result)
         finally:

@@ -1,9 +1,10 @@
 """The Generation queue in PostgreSQL: claim, lease, dispatch, completion, recovery."""
 
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
+
+from tests.db.conftest import MIGRATIONS
 
 LEASE_SECONDS = 60
 
@@ -19,12 +20,12 @@ def test_legacy_provider_rate_limit_records_become_uncertain(db):
     job = _claim(db)
     assert job["id"] == unrelated_id and _dispatch(db, job)
     assert _fail(db, job, "CONTENT_POLICY")
+    undispatched_id = _enqueue(db, user, brand)
+    job = _claim(db)
+    assert job["id"] == undispatched_id and _fail(db, job, "RATE_LIMITED")
     before = _generation(db, legacy_id)
     request_before = _request_state(db, legacy_id)
-    migration = (
-        Path(__file__).resolve().parents[3]
-        / "supabase" / "migrations" / "00026_provider_rate_limit.sql"
-    )
+    migration = MIGRATIONS / "00026_provider_rate_limit.sql"
     with db.transaction():
         db.execute(migration.read_text())
     after = _generation(db, legacy_id)
@@ -34,6 +35,7 @@ def test_legacy_provider_rate_limit_records_become_uncertain(db):
         assert after[field] == before[field]
     assert _request_state(db, legacy_id) == request_before
     assert _generation(db, unrelated_id)["error_code"] == "CONTENT_POLICY"
+    assert _generation(db, undispatched_id)["error_code"] == "RATE_LIMITED"
 
 
 def _user_and_brand(db):

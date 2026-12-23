@@ -43,7 +43,7 @@ The moment Basar sends a **Generation**'s paid call to the provider. Work stoppe
 _Avoid_: Submit, send, execute
 
 **Uncertain Outcome**:
-A **Generation** that was **Dispatched** but whose result Basar never received, so the user may have been charged without getting an image. Never retried without the user's confirmation.
+A **Generation** that was **Dispatched** but whose result was lost or whose provider response does not rule out billing. The user may have been charged without getting an image. Never retried without the user's confirmation.
 _Avoid_: Lost job, unknown failure
 
 **Generation Source**:

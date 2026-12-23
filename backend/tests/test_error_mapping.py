@@ -41,18 +41,28 @@ def test_401_is_invalid_key():
     assert code == "INVALID_KEY"
 
 
-def test_429_is_rate_limited():
+def test_429_is_provider_rate_limited():
     code, _ = classify_provider_error(_status_error(429))
     assert code == "PROVIDER_RATE_LIMITED"
 
 
-@pytest.mark.parametrize("error_code", ["insufficient_quota", "credit_balance_exhausted", "project_spend_limit_exceeded"])
-def test_openai_quota_errors_are_provider_rate_limits(error_code):
+@pytest.mark.parametrize(
+    ("status", "error_code"),
+    [(400, "insufficient_quota"), (403, "credit_balance_exhausted"), (400, "project_spend_limit_exceeded")],
+)
+def test_openai_quota_errors_are_provider_rate_limits(status, error_code):
     code, message = classify_provider_error(
-        _status_error(429, '{"error":{"code":"' + error_code + '"}}')
+        _status_error(status, '{"error":{"code":"' + error_code + '"}}')
     )
     assert code == "PROVIDER_RATE_LIMITED"
     assert "Agent Allowance" in message
+
+
+def test_openai_quota_error_type_without_code_is_provider_rate_limit():
+    code, _ = classify_provider_error(
+        _status_error(400, '{"error":{"type":"insufficient_quota","code":null}}')
+    )
+    assert code == "PROVIDER_RATE_LIMITED"
 
 
 def test_400_with_policy_body_is_content_policy():

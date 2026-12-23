@@ -106,8 +106,8 @@ def db(monkeypatch):
             status="failed",
             image_path=None,
             provider_request_id=None,
-            error_code="RATE_LIMITED",
-            error_message="Slow down",
+            error_code="PROVIDER_RATE_LIMITED",
+            error_message="Check your provider account, limits and billing. Basar's Agent Allowance was not the cause.",
             created_at="2026-06-07T12:00:00+00:00",
             completed_at="2026-06-07T12:00:05+00:00",
         ),
@@ -472,7 +472,8 @@ def test_history_lists_terminal_generations_newest_first(api):
         "created_at": "2026-06-07T12:30:00Z",
         "completed_at": "2026-06-07T12:30:15Z",
     }
-    assert body["items"][1]["error_message"] == "Slow down"
+    assert "provider account" in body["items"][1]["error_message"]
+    assert "Agent Allowance" in body["items"][1]["error_message"]
 
 
 def test_history_filters_by_status(api):

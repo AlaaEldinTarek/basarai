@@ -21,6 +21,7 @@ from app.config import settings
 from app.models.generation import LogoModeEnum, PlatformPresetEnum, ProviderEnum
 from app.routers import agent_connections
 from app.services import agent_generations, agent_reads, brands, connections
+from app.services.error_mapping import PROVIDER_RATE_LIMIT_UNCERTAIN_MESSAGE
 from app.services.errors import NotFoundError, ServiceError
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
@@ -34,12 +35,15 @@ PERMISSIONS = {
 }
 
 
-def failure(code, message, retryable=False, **extra):
+def failure(code, message, retryable=False, *, include_details=False, **extra):
     body = {"code": code, "message": message, "retryable": retryable, **extra}
+    content = [TextContent(type="text", text=message)]
+    if include_details:
+        content.append(TextContent(type="text", text=json.dumps(body, ensure_ascii=False)))
     return CallToolResult(
         isError=True,
         structuredContent=body,
-        content=[TextContent(type="text", text=json.dumps(body, ensure_ascii=False))],
+        content=content,
     )
 
 
@@ -84,10 +88,12 @@ async def execute_tool(ctx, name, handler, request_id, **kwargs):
             data = await run_in_threadpool(handler, conn["user_id"], **kwargs)
         body = jsonable_encoder(data)
         if body.get("error_code") == "PROVIDER_OUTCOME_UNKNOWN":
+            rate_limit = body.get("error_message") == PROVIDER_RATE_LIMIT_UNCERTAIN_MESSAGE
             return failure(
                 "PROVIDER_OUTCOME_UNKNOWN",
-                body.get("error_message")
-                or "Your provider may have charged you. Ask before starting a new paid attempt.",
+                PROVIDER_RATE_LIMIT_UNCERTAIN_MESSAGE if rate_limit
+                else "Your provider may have charged you. Ask before starting a new paid attempt.",
+                include_details=rate_limit,
                 requires_user_confirmation=True,
                 provider_request_id=body.get("provider_request_id"),
                 generation_id=body["id"],
@@ -99,6 +105,7 @@ async def execute_tool(ctx, name, handler, request_id, **kwargs):
                 body["error_message"]
                 if body.get("error_code") in {"CANCELLED_BEFORE_DISPATCH", "PROVIDER_RATE_LIMITED"}
                 else "Generation failed.",
+                include_details=body.get("error_code") == "PROVIDER_RATE_LIMITED",
                 idempotency_replay=body.get("idempotency_replay", False),
                 generation_id=body["id"],
             )

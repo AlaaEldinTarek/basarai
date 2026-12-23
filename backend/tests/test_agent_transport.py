@@ -523,7 +523,10 @@ def test_hidden(transport, tool):
             brand_id=brand,
             **extra,
         )
-        assert r.json()["result"]["structuredContent"]["code"] == "NOT_FOUND", r.text
+        result = r.json()["result"]
+        assert result["structuredContent"]["code"] == "NOT_FOUND", r.text
+        assert result["content"][0]["text"] == "Not found"
+        assert len(result["content"]) == 2
     assert not fake.signed_urls
 
 
