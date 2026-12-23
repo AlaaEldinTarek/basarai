@@ -26,7 +26,7 @@ from app.core.supabase import get_service_client
 from app.core.vault import read_secret
 from app.models.generation import LogoModeEnum, ProviderEnum
 from app.services import generation_queue
-from app.services.error_mapping import classify_provider_error
+from app.services.error_mapping import classify_dispatched_provider_error
 from app.services.errors import ValidationError
 from app.services.generation_queue import ClaimedGeneration
 from app.services.generations import (
@@ -128,22 +128,24 @@ async def _call_provider(run_blocking, plan: GenerationPlan, api_key: str, full_
             ),
             timeout=PROVIDER_TIMEOUT_SECONDS,
         )
-    except TimeoutError as exc:
-        raise ProviderError(
-            "TIMEOUT",
-            "The request took too long to complete. Please try again.",
-        ) from exc
-    except ProviderError:
-        raise
     except Exception as exc:
-        code, user_msg = classify_provider_error(exc)
+        code, user_msg, provider_rate_limited = classify_dispatched_provider_error(exc, plan.provider.value)
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
         logger.warning(
-            "provider error mapped to %s generation_id=%s provider=%s",
+            "provider error mapped to %s generation_id=%s provider=%s http_status=%s exception_type=%s",
             code, generation_id, plan.provider.value,
+            status if isinstance(status, int) else "unknown",
+            type(exc).__name__,
         )
-        headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
+        headers = getattr(response, "headers", {}) or {}
         request_id = headers.get("x-request-id") or getattr(exc, "request_id", None)
-        raise ProviderError(code, user_msg, request_id if isinstance(request_id, str) else None) from exc
+        raise ProviderError(
+            code,
+            user_msg,
+            request_id if isinstance(request_id, str) else None,
+            provider_rate_limited=provider_rate_limited,
+        ) from exc
 
 
 def _discard(paths: list[str]) -> None:
@@ -263,10 +265,10 @@ class Worker:
             try:
                 result = await _call_provider(self._blocking, plan, api_key, full_prompt, job.id)
             except ProviderError as exc:
-                if exc.code in {"TIMEOUT", "NETWORK", "PROVIDER_SERVER_ERROR"}:
-                    await self._blocking(self._fail, job, "PROVIDER_OUTCOME_UNKNOWN", "You may have been charged. Confirm before trying again.", exc.request_id)
-                else:
-                    await self._blocking(self._fail, job, exc.code, exc.user_message, exc.request_id)
+                await self._blocking(
+                    self._fail, job, exc.code, exc.user_message, exc.request_id,
+                    provider_rate_limited=exc.provider_rate_limited,
+                )
                 return
             await self._blocking(self._finish, job, brand, plan, result)
         finally:
@@ -381,8 +383,11 @@ class Worker:
         _discard(stored)
         self._fail(job, "INTERNAL_ERROR", "Internal error")
 
-    def _fail(self, job: ClaimedGeneration, code: str, message: str, request_id: str | None = None) -> None:
-        if generation_queue.fail(job, code, message, request_id):
+    def _fail(
+        self, job: ClaimedGeneration, code: str, message: str, request_id: str | None = None,
+        *, provider_rate_limited: bool = False,
+    ) -> None:
+        if generation_queue.fail(job, code, message, request_id, provider_rate_limited=provider_rate_limited):
             _event("complete", job.id, outcome="failed", code=code)
         else:
             _event("stale", job.id, step="fail")

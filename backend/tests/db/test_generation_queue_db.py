@@ -4,7 +4,58 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from uuid import uuid4
 
+from tests.db.conftest import MIGRATIONS
+
 LEASE_SECONDS = 60
+
+
+def test_legacy_provider_rate_limit_records_become_uncertain(db_before_provider_rate_limit):
+    db = db_before_provider_rate_limit
+    _clear_queue(db)
+    user, brand = _user_and_brand(db)
+    legacy_id = _enqueue(db, user, brand)
+    job = _claim(db)
+    assert job["id"] == legacy_id and _dispatch(db, job)
+    assert _fail(db, job, "RATE_LIMITED")
+    unrelated_id = _enqueue(db, user, brand)
+    job = _claim(db)
+    assert job["id"] == unrelated_id and _dispatch(db, job)
+    assert _fail(db, job, "CONTENT_POLICY")
+    undispatched_id = _enqueue(db, user, brand)
+    job = _claim(db)
+    assert job["id"] == undispatched_id and _fail(db, job, "RATE_LIMITED")
+    before = _generation(db, legacy_id)
+    request_before = _request_state(db, legacy_id)
+    migration = MIGRATIONS / "00026_provider_rate_limit.sql"
+    with db.transaction():
+        db.execute(migration.read_text())
+    after = _generation(db, legacy_id)
+    assert after["error_code"] == "PROVIDER_OUTCOME_UNKNOWN"
+    assert after["provider_rate_limited"] is True
+    assert "Agent Allowance" in after["error_message"] and "may have been charged" in after["error_message"]
+    for field in ("status", "prompt", "image_path", "dispatched_at", "completed_at"):
+        assert after[field] == before[field]
+    assert _request_state(db, legacy_id) == request_before
+    assert _generation(db, unrelated_id)["error_code"] == "CONTENT_POLICY"
+    assert _generation(db, undispatched_id)["error_code"] == "RATE_LIMITED"
+    assert not _generation(db, unrelated_id)["provider_rate_limited"]
+    assert not _generation(db, undispatched_id)["provider_rate_limited"]
+
+
+def test_provider_rate_limit_cause_is_stored_atomically_with_failure(db):
+    _clear_queue(db)
+    user, brand = _user_and_brand(db)
+    gid = _enqueue(db, user, brand)
+    job = _claim(db)
+    assert job["id"] == gid and _dispatch(db, job)
+    assert db.execute(
+        "select fail_generation(%s, %s, %s, %s, null, true)",
+        (gid, job["lease_id"], "PROVIDER_OUTCOME_UNKNOWN", "Reworded message"),
+    ).fetchone()[0]
+    row = _generation(db, gid)
+    assert row["status"] == "failed" and row["provider_rate_limited"]
+    assert row["error_message"] == "Reworded message"
+    assert _request_state(db, gid) == "failed"
 
 
 def _user_and_brand(db):

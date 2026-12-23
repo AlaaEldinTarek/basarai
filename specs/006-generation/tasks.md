@@ -4,6 +4,8 @@ description: "Task list for Image Generation implementation"
 
 # Tasks: Image Generation
 
+> Historical MVP tasks. Provider rate-limit and error-code behavior is superseded by [MCP rate limits](../../docs/mcp.md#rate-limits).
+
 **Input**: Design documents from `/specs/006-generation/`
 **Prerequisites**: [plan.md](./plan.md), [spec.md](./spec.md), [research.md](./research.md), [data-model.md](./data-model.md), [contracts/generate-api.md](./contracts/generate-api.md), [quickstart.md](./quickstart.md)
 

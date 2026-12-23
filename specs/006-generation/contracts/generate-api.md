@@ -1,5 +1,7 @@
 # API Contract: Image Generation
 
+> Historical MVP contract. Provider rate-limit and error-code behavior is superseded by [MCP rate limits](../../../docs/mcp.md#rate-limits).
+
 **Branch**: `006-generation` | **Date**: 2026-04-11
 **Router prefix**: `/brands/{brand_id}`
 **Auth**: All endpoints require `Authorization: Bearer <supabase_access_token>` (Supabase JWT verified via JWKS).

@@ -107,9 +107,11 @@ def poll(user, brand_id, generation_id):
             "status": row["status"],
             "hint": "Poll get_generation in five seconds.",
         }
-    return generations.build_detail_response(row, owned["name"]).model_dump(
+    result = generations.build_detail_response(row, owned["name"]).model_dump(
         mode="json", exclude={"preview_url"}
     )
+    result["provider_rate_limited"] = row.get("provider_rate_limited", False)
+    return result
 
 
 async def enqueue(conn, brand_id, idempotency_key, include_preview, **inputs):

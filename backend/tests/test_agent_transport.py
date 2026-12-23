@@ -7,6 +7,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from google.genai import errors as genai_errors
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from PIL import Image
@@ -126,6 +127,8 @@ def test_default_off(client):
         "access_off",
         "logo_removed",
         "limited",
+        "openai_rate_limit",
+        "gemini_rate_limit",
         "infra",
         "upload_retry",
         "delete_during_call",
@@ -144,6 +147,7 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
     generation_queue.set_enqueue_listener(wake)
     approved = True
     client, fake = transport
+    provider_name = "gemini" if fault == "gemini_rate_limit" else "openai"
     monkeypatch.setattr(settings, "MCP_GENERATION_WAIT_SECONDS", 0)
     monkeypatch.setattr(
         connections,
@@ -159,7 +163,7 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
         {
             "id": "k",
             "brand_id": B,
-            "provider": "openai",
+            "provider": provider_name,
             "is_active": True,
             "vault_secret_id": "secret",
         }
@@ -219,6 +223,9 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
 
     async def provider(**kwargs):
         calls.append(1)
+        if fault == "openai_rate_limit":
+            response = httpx.Response(429, request=httpx.Request("POST", "https://provider.example"))
+            response.raise_for_status()
         if fault == "after_marker":
             raise SimulatedCrash()
         if fault == "delete_during_call":
@@ -229,6 +236,17 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
 
     patch_everywhere(monkeypatch, "openai_generate", provider)
 
+    def gemini(**_kwargs):
+        calls.append(1)
+        response = httpx.Response(429, request=httpx.Request("POST", "https://provider.example"))
+        raise genai_errors.ClientError(
+            429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "private quota details"}},
+            response,
+        )
+
+    if fault == "gemini_rate_limit":
+        patch_everywhere(monkeypatch, "gemini_generate", gemini)
+
     def send(prompt="test the queue"):
         result = call(
             client,
@@ -237,7 +255,7 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
             brand_id=B,
             prompt=prompt,
             logo_mode="watermark" if fault == "logo_removed" else "none",
-            provider="openai",
+            provider=provider_name,
             platform_preset="instagram_post",
             idempotency_key="same",
         )
@@ -260,6 +278,27 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
     assert len(fake.tables["generation_requests"]) == 1
     assert send()["idempotency_replay"] and not calls
     assert wakes == [1]
+    if fault in ("openai_rate_limit", "gemini_rate_limit"):
+        assert asyncio.run(worker.run_once())
+        expected = "PROVIDER_RATE_LIMITED" if fault == "gemini_rate_limit" else "PROVIDER_OUTCOME_UNKNOWN"
+        result = send()
+        assert result["code"] == expected and result["generation_id"] == generation["id"]
+        assert result["idempotency_replay"] and not result["retryable"]
+        assert "Agent Allowance" in result["message"] and "private quota details" not in result["message"]
+        assert bool(result.get("requires_user_confirmation")) == (fault == "openai_rate_limit")
+        assert generation["provider_rate_limited"]
+        if fault == "openai_rate_limit":
+            generation["error_message"] = "Reworded provider-limit message; you may have been charged."
+        missing_preview = call(
+            client, "get_generation", "generations:read",
+            brand_id=B, generation_id=generation["id"],
+        ).json()["result"]
+        text_content = " ".join(item["text"] for item in missing_preview["content"] if item["type"] == "text")
+        assert expected in text_content and generation["id"] in text_content
+        assert generation["dispatched_at"]
+        assert not asyncio.run(worker.run_once()) and len(calls) == 1
+        assert not fake.tables["generation_requests"][0].get("refunded_at")
+        return
     if fault in ("access_off", "logo_removed"):
         brand = fake.tables["brands"][0]
         if fault == "access_off":
@@ -487,7 +526,10 @@ def test_hidden(transport, tool):
             brand_id=brand,
             **extra,
         )
-        assert r.json()["result"]["structuredContent"]["code"] == "NOT_FOUND", r.text
+        result = r.json()["result"]
+        assert result["structuredContent"]["code"] == "NOT_FOUND", r.text
+        assert result["content"][0]["text"] == "Not found"
+        assert len(result["content"]) == 2
     assert not fake.signed_urls
 
 

@@ -7,6 +7,7 @@ and drops the database afterwards. Without the variable these tests skip.
 """
 
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -27,8 +28,8 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip)
 
 
-@pytest.fixture(scope="session")
-def database_url():
+@contextmanager
+def _migrated_database(before: str | None = None):
     import psycopg
 
     name = f"basar_test_{uuid4().hex[:12]}"
@@ -39,12 +40,28 @@ def database_url():
         with psycopg.connect(url, autocommit=True) as conn:
             conn.execute(STUBS.read_text())
             for migration in sorted(MIGRATIONS.glob("*.sql")):
+                if before is not None and migration.name.startswith(before):
+                    break
                 with conn.transaction():
                     conn.execute(migration.read_text())
         yield url
     finally:
         with psycopg.connect(DSN, autocommit=True) as admin:
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+@pytest.fixture(scope="session")
+def database_url():
+    with _migrated_database() as url:
+        yield url
+
+
+@pytest.fixture
+def db_before_provider_rate_limit():
+    import psycopg
+
+    with _migrated_database(before="00026") as url, psycopg.connect(url, autocommit=True) as conn:
+        yield conn
 
 
 @pytest.fixture

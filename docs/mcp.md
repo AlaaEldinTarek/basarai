@@ -2,7 +2,7 @@
 
 Keep MCP_ENABLED false in production until private Generation storage has been migrated and verified. Start with a development environment and a disposable Brand.
 
-1. Apply the migrations through 00025 (including worker cleanup) on the target environment. In Clerk Development open OAuth applications, then Scopes. Create and advertise brands:read (view Brands and Brand Kits), generations:read (view prompts and images) and generations:write (generate with your own OpenAI or Google account, charges may apply).
+1. Apply the migrations through 00026 (including worker cleanup and provider rate-limit reclassification) on the target environment. In Clerk Development open OAuth applications, then Scopes. Create and advertise brands:read (view Brands and Brand Kits), generations:read (view prompts and images) and generations:write (generate with your own OpenAI or Google account, charges may apply).
 2. In Settings enable S256 PKCE, opaque access tokens, audience inclusion and consent. Use Basar branding. Publish CIMD and explicitly register the client metadata URL. Only enable DCR for clients requiring it. Keep unknown clients restricted. Default to both read scopes, allow write only when needed. Clerk includes offline access. See the [live findings](clerk-grant-spike.md).
 3. Set MCP_ENABLED=true and MCP_RESOURCE_URL to the externally visible HTTPS URL ending in /mcp. HTTP is accepted only for loopback development. Supply CLERK_SECRET_KEY and CLERK_ISSUER from the same instance on the backend. Restart the server. The frontend proxy forwards MCP and resource metadata without a web session.
 4. In the web app, enable Agent Access for the test Brand. Add the resource URL to a client, authorize, and call list_brands. Check that other Brands stay hidden. The client must request the exact resource as audience.
@@ -41,8 +41,16 @@ https://basar.example/mcp
 
 ## Paid work and verification
 
-Enable MCP_GENERATION_ENABLED only after verifying the worker and applying migrations through 00025. Require both generations:read and generations:write and explicit approval in Connected agents. Enabling spending allows this client to charge the user's OpenAI or Google account for eligible Brands. Authorization defaults alone do not prevent spending.
+Enable MCP_GENERATION_ENABLED only after verifying the worker and applying migrations through 00026. Require both generations:read and generations:write and explicit approval in Connected agents. Enabling spending allows this client to charge the user's OpenAI or Google account for eligible Brands. Authorization defaults alone do not prevent spending.
 
 Call list_generation_options first. Use a new idempotency key per intentional Generation and reuse it for retries for 30 days after completion. The server waits up to MCP_GENERATION_WAIT_SECONDS (40 by default). Poll get_generation for pending or processing results. A timeout does not cancel work. Web requests return GENERATION_PENDING after 120 seconds if the queue is still processing. Retry with the original key. Deleting a queued Generation releases its running slot but preserves hourly and daily usage. A confirmed pre-dispatch cancellation refunds Agent Allowance. On PROVIDER_OUTCOME_UNKNOWN ask the user before trying a new key because billing may have occurred. If previews do not render, follow the signed URL.
 
 For each client, record the client version, issuer, granted permissions, and whether the preview renders. Check hidden Brands, pagination, repeated keys, the hourly and daily caps, and disconnect while a job is queued. Use a fake provider for crash recovery and spending tests. Real-client compatibility is pending until these steps are exercised.
+
+## Rate limits
+
+- `RATE_LIMITED` is Basar's Agent Allowance denial. No Generation was reserved. Respect the returned retry-after hint.
+- `PROVIDER_RATE_LIMITED` means the provider reported an account or quota limit and a documented HTTP rejection established that the request was not billed. Check the provider account, limits and billing. The dispatched attempt still counts against Agent Allowance.
+- If the provider reported a limit after Dispatch but billing could not be ruled out, the tool returns `PROVIDER_OUTCOME_UNKNOWN` with provider-limit context and `requires_user_confirmation: true`. Ask before another paid attempt. Never automatically retry the provider with a new key.
+
+Provider rate-limit errors preserve the plain-text message and add JSON text with the error code and Generation ID, also available in structured error content. Other errors retain their existing format. See the [Gemini billing FAQ](https://aistudio.google.com/docs/billing#am-i-charged-for-failed-requests) and [OpenAI 429 guidance](https://help.openai.com/en/articles/5955604-troubleshooting-api-rate-limits-and-429-errors).

@@ -34,12 +34,15 @@ PERMISSIONS = {
 }
 
 
-def failure(code, message, retryable=False, **extra):
+def failure(code, message, retryable=False, *, include_details=False, **extra):
     body = {"code": code, "message": message, "retryable": retryable, **extra}
+    content = [TextContent(type="text", text=message)]
+    if include_details:
+        content.append(TextContent(type="text", text=json.dumps(body, ensure_ascii=False)))
     return CallToolResult(
         isError=True,
         structuredContent=body,
-        content=[TextContent(type="text", text=message)],
+        content=content,
     )
 
 
@@ -83,10 +86,15 @@ async def execute_tool(ctx, name, handler, request_id, **kwargs):
         else:
             data = await run_in_threadpool(handler, conn["user_id"], **kwargs)
         body = jsonable_encoder(data)
+        provider_rate_limited = body.pop("provider_rate_limited", False)
         if body.get("error_code") == "PROVIDER_OUTCOME_UNKNOWN":
+            message = "Your provider may have charged you. Ask before starting a new paid attempt."
+            if provider_rate_limited and body.get("error_message"):
+                message = body["error_message"]
             return failure(
                 "PROVIDER_OUTCOME_UNKNOWN",
-                "Your provider may have charged you. Ask before starting a new paid attempt.",
+                message,
+                include_details=provider_rate_limited,
                 requires_user_confirmation=True,
                 provider_request_id=body.get("provider_request_id"),
                 generation_id=body["id"],
@@ -96,8 +104,9 @@ async def execute_tool(ctx, name, handler, request_id, **kwargs):
             return failure(
                 body.get("error_code") or "GENERATION_FAILED",
                 body["error_message"]
-                if body.get("error_code") == "CANCELLED_BEFORE_DISPATCH"
+                if body.get("error_code") in {"CANCELLED_BEFORE_DISPATCH", "PROVIDER_RATE_LIMITED"}
                 else "Generation failed.",
+                include_details=body.get("error_code") == "PROVIDER_RATE_LIMITED",
                 idempotency_replay=body.get("idempotency_replay", False),
                 generation_id=body["id"],
             )
