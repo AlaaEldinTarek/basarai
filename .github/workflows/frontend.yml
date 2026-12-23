@@ -7,7 +7,7 @@ on:
       - "frontend/**"
       - ".github/workflows/frontend.yml"
   push:
-    branches: [master]
+    branches: [master, iterate-generations]
     paths:
       - "frontend/**"
       - ".github/workflows/frontend.yml"

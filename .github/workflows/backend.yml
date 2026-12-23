@@ -8,7 +8,7 @@ on:
       - "supabase/migrations/**"
       - ".github/workflows/backend.yml"
   push:
-    branches: [master]
+    branches: [master, iterate-generations]
     paths:
       - "backend/**"
       - "supabase/migrations/**"
