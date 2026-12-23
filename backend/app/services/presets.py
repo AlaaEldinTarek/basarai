@@ -35,7 +35,9 @@ PRESET_TO_ASPECT_RATIO: dict[str, str] = {
 }
 
 MODEL_FOR_PROVIDER: dict[str, str] = {
-    "openai": "gpt-image-2",
+    # gpt-image-2 shuts down on 10 Feb 2027 (ADR 0007). Past Generations keep
+    # the model they recorded.
+    "openai": "gpt-image-2.6-flare",
     # Nano Banana Pro. The "-preview" ID was retired (404 NOT_FOUND).
     "gemini": "gemini-3-pro-image",
 }

@@ -312,7 +312,7 @@ def test_generate_success_returns_succeeded_generation(api, db, provider_calls):
     assert body["status"] == "succeeded"
     assert body["prompt"] == "A latte on a wooden table"
     assert body["provider"] == "openai"
-    assert body["model"] == "gpt-image-2"
+    assert body["model"] == "gpt-image-2.6-flare"
     assert (body["width"], body["height"]) == (1080, 1080)
     assert body["logo_mode"] == "none"
     assert body["image_url"] == _signed(f"brands/{BRAND_ID}/generations/{body['id']}.png")

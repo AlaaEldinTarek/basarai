@@ -57,7 +57,7 @@ def test_validated_request_resolves_preset_size_model_and_key(db):
 
     assert (plan.width, plan.height) == (1080, 1920)
     assert plan.aspect_ratio == "9:16"
-    assert plan.model == "gpt-image-2"
+    assert plan.model == "gpt-image-2.6-flare"
     assert plan.active_key["id"] == "k1"
 
 
