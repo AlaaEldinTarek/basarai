@@ -46,6 +46,25 @@ _Avoid_: Submit, send, execute
 A **Generation** that was **Dispatched** but whose result Basar never received, so the user may have been charged without getting an image. Never retried without the user's confirmation.
 _Avoid_: Lost job, unknown failure
 
+**Based-On Generation**:
+The earlier **Generation** a new one was made from, recorded with the kind of relationship: **Reuse**, **Variation** or **Edit**. A Generation has at most one, from the same **Brand**.
+_Avoid_: Source Generation, parent, original, base generation
+
+**Reuse**:
+A new **Generation** started from a **Based-On Generation**'s inputs, without its image.
+_Avoid_: Retry, regenerate, duplicate
+
+**Variation**:
+A new **Generation** that sends the **Based-On Generation**'s image to the provider and asks for something close to it.
+
+**Edit**:
+A new **Generation** that sends the **Based-On Generation**'s image to the provider with the user's instruction for changing it. The **Based-On Generation** itself never changes.
+_Avoid_: Modify, update
+
+**Charge Confirmation**:
+The user's explicit approval in Basar to start a **Generation Request** that may repeat an **Uncertain Outcome**'s charge.
+_Avoid_: Warning, override, retry approval
+
 **Generation Source**:
 Where a **Generation** was requested from: `web`, `mcp`, `api` or `unknown`. Basar sets it on the server, never the caller.
 
