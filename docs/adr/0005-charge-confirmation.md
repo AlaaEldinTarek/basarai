@@ -10,13 +10,15 @@ A new key alone let an Agent Client start a paid attempt that could repeat an Un
 ## Consequences
 
 A request needs confirmation when either of these holds:
-- it reuses an Uncertain Outcome as its **Source Generation**, even with changed inputs; or
+- it reuses an Uncertain Outcome as its **Based-On Generation**, even with changed inputs; or
 - its effective generation inputs match an Uncertain Outcome for the same user and Brand within the 30-day idempotency window.
 
 The match uses a duplicate-charge fingerprint kept separate from the idempotency fingerprint:
 - It covers the normalized prompt (whitespace collapsed, case kept), provider, Platform Preset and Logo Mode.
-- It leaves out the Source Generation and relationship kind, so changing only those cannot bypass confirmation.
+- It leaves out the Based-On Generation and relationship kind, so changing only those cannot bypass confirmation.
 - A change to the Brand Kit or logo alone doesn't make a request different.
+- When this ships, Basar backfills fingerprints for existing Uncertain Outcomes from the last 30 days wherever their inputs are still stored.
+- A fingerprint is kept for the 30-day window even if its Generation or Brand is deleted afterwards, so deleting an Uncertain Outcome cannot skip confirmation. Like the idempotency record, it holds no prompt text.
 
 **Over MCP:**
 - The request returns `CONFIRMATION_REQUIRED` with a link to the web app, and reserves nothing.

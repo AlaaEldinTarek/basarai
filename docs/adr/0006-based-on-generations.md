@@ -1,6 +1,6 @@
-# Iterate through new Generations linked to a Source Generation
+# Iterate through new Generations linked to a Based-On Generation
 
-Users and Agent Clients want to build on earlier results. Reuse, Variation and Edit each create a new, independent Generation that records one Source Generation and the kind of relationship. Generations stay immutable, so history never changes beneath a user or agent, and every new attempt passes the same permission and spending checks as any other.
+Users and Agent Clients want to build on earlier results. Reuse, Variation and Edit each create a new, independent Generation that records one Based-On Generation and the kind of relationship. Generations stay immutable, so history never changes beneath a user or agent, and every new attempt passes the same permission and spending checks as any other.
 
 ## Considered Options
 
@@ -10,9 +10,10 @@ Users and Agent Clients want to build on earlier results. Reuse, Variation and E
 ## Consequences
 
 **The link:**
-- The Source Generation must belong to the same Brand. Otherwise the request returns `NOT_FOUND`.
-- Each Generation has at most one Source Generation, so lineage is a tree.
-- Deleting a Source Generation never deletes its descendants. They keep the relationship kind and lose the link.
+- It is named `based_on_generation_id` in the database and the API, web and MCP alike.
+- The Based-On Generation must belong to the same Brand. Otherwise the request returns `NOT_FOUND`.
+- Each Generation has at most one Based-On Generation, so lineage is a tree.
+- Deleting a Based-On Generation never deletes its descendants. They keep the relationship kind and lose the link.
 
 **Reuse:**
 - Reuse copies the earlier inputs as editable defaults under today's Brand Kit.
