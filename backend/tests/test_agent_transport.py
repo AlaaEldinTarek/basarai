@@ -286,6 +286,9 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
         assert result["idempotency_replay"] and not result["retryable"]
         assert "Agent Allowance" in result["message"] and "private quota details" not in result["message"]
         assert bool(result.get("requires_user_confirmation")) == (fault == "openai_rate_limit")
+        assert generation["provider_rate_limited"]
+        if fault == "openai_rate_limit":
+            generation["error_message"] = "Reworded provider-limit message; you may have been charged."
         missing_preview = call(
             client, "get_generation", "generations:read",
             brand_id=B, generation_id=generation["id"],

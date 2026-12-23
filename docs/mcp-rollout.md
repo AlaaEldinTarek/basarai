@@ -42,6 +42,12 @@ Resume web writes on the new version only. Follow [MCP setup](mcp.md) before ena
 
 ## Provider rate-limit follow-up (00026)
 
-Apply migration 00026 on the target database as part of the provider rate-limit release. It reclassifies legacy failed Generations with `RATE_LIMITED` and a recorded Dispatch marker to `PROVIDER_OUTCOME_UNKNOWN` because the old error mapper did not record the provider HTTP response needed to confirm no billing. Generation content, status, timestamps, Dispatch markers and Agent Allowance reservations are preserved. Legacy records with no Dispatch marker retain their historical codes. Verify that no Dispatch-marked failed Generation retains the legacy code.
+Apply migration 00026 on the target database as part of the provider rate-limit release. It adds the stored `provider_rate_limited` cause and reclassifies legacy failed Generations with `RATE_LIMITED` and a recorded Dispatch marker to `PROVIDER_OUTCOME_UNKNOWN` because the old error mapper did not record the provider HTTP response needed to confirm no billing. Generation content, status, timestamps except `updated_at`, Dispatch markers and Agent Allowance reservations are preserved. Legacy records with no Dispatch marker retain their historical codes. Verify that no Dispatch-marked failed Generation retains the legacy code.
+
+```sql
+select count(*) from public.generations
+where status = 'failed' and error_code = 'RATE_LIMITED' and dispatched_at is not null;
+select to_regprocedure('public.fail_generation(uuid,uuid,text,text,text,boolean)');
+```
 
 New provider limits use `PROVIDER_RATE_LIMITED` when the documented rejection establishes no charge. If billing is uncertain, the Generation records `PROVIDER_OUTCOME_UNKNOWN` with provider-limit context. `RATE_LIMITED` remains reserved for Agent Allowance denials without a Generation. Verify with faked provider responses only.

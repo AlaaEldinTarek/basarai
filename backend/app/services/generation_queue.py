@@ -105,7 +105,10 @@ def complete(job: ClaimedGeneration, *, image_path: str, preview_path: str | Non
     )
 
 
-def fail(job: ClaimedGeneration, code: str, message: str, request_id: str | None = None) -> bool:
+def fail(
+    job: ClaimedGeneration, code: str, message: str, request_id: str | None = None,
+    *, provider_rate_limited: bool = False,
+) -> bool:
     return bool(
         _rpc(
             "fail_generation",
@@ -115,6 +118,7 @@ def fail(job: ClaimedGeneration, code: str, message: str, request_id: str | None
                 "p_error_code": code,
                 "p_error_message": message,
                 "p_provider_request_id": request_id,
+                "p_provider_rate_limited": provider_rate_limited,
             },
         )
     )

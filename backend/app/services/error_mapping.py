@@ -111,7 +111,7 @@ def classify_provider_error(exc: Exception) -> tuple[str, str]:
     if isinstance(exc, genai_errors.APIError):
         return _classify_gemini_error(exc)
 
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return ("TIMEOUT", ERROR_USER_MESSAGES["TIMEOUT"])
 
     if isinstance(exc, (httpx.ConnectError, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)):
@@ -145,11 +145,11 @@ def classify_provider_error(exc: Exception) -> tuple[str, str]:
     return ("PROVIDER_SERVER_ERROR", ERROR_USER_MESSAGES["PROVIDER_SERVER_ERROR"])
 
 
-def classify_dispatched_provider_error(exc: Exception, provider: str) -> tuple[str, str]:
+def classify_dispatched_provider_error(exc: Exception, provider: str) -> tuple[str, str, bool]:
     """Preserve uncertainty after Dispatch unless billing has been ruled out."""
     code, message = classify_provider_error(exc)
     if code == "PROVIDER_RATE_LIMITED" and not _provider_rate_limit_billing_ruled_out(exc, provider):
-        return "PROVIDER_OUTCOME_UNKNOWN", PROVIDER_RATE_LIMIT_UNCERTAIN_MESSAGE
+        return "PROVIDER_OUTCOME_UNKNOWN", PROVIDER_RATE_LIMIT_UNCERTAIN_MESSAGE, True
     if code in {"TIMEOUT", "NETWORK", "PROVIDER_SERVER_ERROR"}:
-        return "PROVIDER_OUTCOME_UNKNOWN", PROVIDER_OUTCOME_UNKNOWN_MESSAGE
-    return code, message
+        return "PROVIDER_OUTCOME_UNKNOWN", PROVIDER_OUTCOME_UNKNOWN_MESSAGE, False
+    return code, message, code == "PROVIDER_RATE_LIMITED"

@@ -496,11 +496,11 @@ class FakeSupabase:
             "succeeded",
         )
 
-    def _rpc_fail_generation(self, p_generation_id, p_lease_id, p_error_code, p_error_message, p_provider_request_id=None):
+    def _rpc_fail_generation(self, p_generation_id, p_lease_id, p_error_code, p_error_message, p_provider_request_id=None, p_provider_rate_limited=False):
         return self._settle(
             p_generation_id,
             p_lease_id,
-            {"status": "failed", "provider_request_id": p_provider_request_id, "error_code": p_error_code, "error_message": (p_error_message or "")[:1000]},
+            {"status": "failed", "provider_request_id": p_provider_request_id, "error_code": p_error_code, "error_message": (p_error_message or "")[:1000], "provider_rate_limited": p_provider_rate_limited},
             "failed",
         )
 

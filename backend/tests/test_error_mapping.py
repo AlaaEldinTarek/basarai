@@ -4,6 +4,7 @@ from google.genai import errors as genai_errors
 
 from app.services.error_mapping import (
     ERROR_USER_MESSAGES,
+    classify_dispatched_provider_error,
     classify_provider_error,
     describe_provider_error,
 )
@@ -63,6 +64,14 @@ def test_openai_quota_error_type_without_code_is_provider_rate_limit():
         _status_error(400, '{"error":{"type":"insufficient_quota","code":null}}')
     )
     assert code == "PROVIDER_RATE_LIMITED"
+
+
+def test_openai_billing_error_after_dispatch_requires_confirmation():
+    code, message, provider_rate_limited = classify_dispatched_provider_error(
+        _status_error(400, '{"error":{"code":"billing_hard_limit_reached"}}'), "openai"
+    )
+    assert code == "PROVIDER_OUTCOME_UNKNOWN"
+    assert provider_rate_limited and "may have been charged" in message
 
 
 def test_400_with_policy_body_is_content_policy():

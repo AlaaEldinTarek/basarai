@@ -21,7 +21,6 @@ from app.config import settings
 from app.models.generation import LogoModeEnum, PlatformPresetEnum, ProviderEnum
 from app.routers import agent_connections
 from app.services import agent_generations, agent_reads, brands, connections
-from app.services.error_mapping import PROVIDER_RATE_LIMIT_UNCERTAIN_MESSAGE
 from app.services.errors import NotFoundError, ServiceError
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
@@ -87,13 +86,15 @@ async def execute_tool(ctx, name, handler, request_id, **kwargs):
         else:
             data = await run_in_threadpool(handler, conn["user_id"], **kwargs)
         body = jsonable_encoder(data)
+        provider_rate_limited = body.pop("provider_rate_limited", False)
         if body.get("error_code") == "PROVIDER_OUTCOME_UNKNOWN":
-            rate_limit = body.get("error_message") == PROVIDER_RATE_LIMIT_UNCERTAIN_MESSAGE
+            message = "Your provider may have charged you. Ask before starting a new paid attempt."
+            if provider_rate_limited and body.get("error_message"):
+                message = body["error_message"]
             return failure(
                 "PROVIDER_OUTCOME_UNKNOWN",
-                PROVIDER_RATE_LIMIT_UNCERTAIN_MESSAGE if rate_limit
-                else "Your provider may have charged you. Ask before starting a new paid attempt.",
-                include_details=rate_limit,
+                message,
+                include_details=provider_rate_limited,
                 requires_user_confirmation=True,
                 provider_request_id=body.get("provider_request_id"),
                 generation_id=body["id"],

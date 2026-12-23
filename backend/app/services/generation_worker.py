@@ -129,13 +129,14 @@ async def _call_provider(run_blocking, plan: GenerationPlan, api_key: str, full_
             timeout=PROVIDER_TIMEOUT_SECONDS,
         )
     except Exception as exc:
-        code, user_msg = classify_dispatched_provider_error(exc, plan.provider.value)
+        code, user_msg, provider_rate_limited = classify_dispatched_provider_error(exc, plan.provider.value)
         response = getattr(exc, "response", None)
         status = getattr(response, "status_code", None)
         logger.warning(
-            "provider error mapped to %s generation_id=%s provider=%s http_status=%s",
+            "provider error mapped to %s generation_id=%s provider=%s http_status=%s exception_type=%s",
             code, generation_id, plan.provider.value,
             status if isinstance(status, int) else "unknown",
+            type(exc).__name__,
         )
         headers = getattr(response, "headers", {}) or {}
         request_id = headers.get("x-request-id") or getattr(exc, "request_id", None)
@@ -143,6 +144,7 @@ async def _call_provider(run_blocking, plan: GenerationPlan, api_key: str, full_
             code,
             user_msg,
             request_id if isinstance(request_id, str) else None,
+            provider_rate_limited=provider_rate_limited,
         ) from exc
 
 
@@ -263,7 +265,10 @@ class Worker:
             try:
                 result = await _call_provider(self._blocking, plan, api_key, full_prompt, job.id)
             except ProviderError as exc:
-                await self._blocking(self._fail, job, exc.code, exc.user_message, exc.request_id)
+                await self._blocking(
+                    self._fail, job, exc.code, exc.user_message, exc.request_id,
+                    provider_rate_limited=exc.provider_rate_limited,
+                )
                 return
             await self._blocking(self._finish, job, brand, plan, result)
         finally:
@@ -378,8 +383,11 @@ class Worker:
         _discard(stored)
         self._fail(job, "INTERNAL_ERROR", "Internal error")
 
-    def _fail(self, job: ClaimedGeneration, code: str, message: str, request_id: str | None = None) -> None:
-        if generation_queue.fail(job, code, message, request_id):
+    def _fail(
+        self, job: ClaimedGeneration, code: str, message: str, request_id: str | None = None,
+        *, provider_rate_limited: bool = False,
+    ) -> None:
+        if generation_queue.fail(job, code, message, request_id, provider_rate_limited=provider_rate_limited):
             _event("complete", job.id, outcome="failed", code=code)
         else:
             _event("stale", job.id, step="fail")
