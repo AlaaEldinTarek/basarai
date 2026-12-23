@@ -426,8 +426,12 @@ class Worker:
         try:
             closed = generation_queue.close_orphaned_requests()
             purged = generation_queue.purge_requests()
-            if closed or purged:
-                logger.info("sweep requests closed=%d purged=%d", closed, purged)
+            confirmations = generation_queue.purge_charge_confirmations()
+            if closed or purged or confirmations:
+                logger.info(
+                    "sweep requests closed=%d purged=%d confirmations_purged=%d",
+                    closed, purged, confirmations,
+                )
         except Exception:
             logger.error("sweep: generation request maintenance failed")
         try:

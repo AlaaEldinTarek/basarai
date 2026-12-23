@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     AGENT_MAX_GENERATIONS_PER_HOUR: int = Field(default=20, gt=0)
     AGENT_MAX_GENERATIONS_PER_DAY: int = Field(default=100, gt=0)
     MCP_RESOURCE_URL: str = ""
+    # Where users approve a Charge Confirmation; MCP links point here.
+    WEB_APP_URL: str = "http://localhost:3001"
     CLERK_SECRET_KEY: SecretStr | None = None
 
     @model_validator(mode="after")

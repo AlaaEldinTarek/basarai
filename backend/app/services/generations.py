@@ -429,6 +429,7 @@ async def generate(
         client_name=client_name,
         client_version=client_version,
     )
+    generation_requests.raise_if_confirmation_needed(reservation)
     if reservation.outcome != generation_requests.RESERVED:
         return await _replay(reservation, brand_id, brand_name)
 

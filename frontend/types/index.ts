@@ -236,3 +236,19 @@ export type AgentConnection = {
   last_used_at: string
   spending_approved: boolean
 }
+
+export type ChargeConfirmation = {
+  id: string
+  state: 'pending' | 'approved' | 'declined' | 'expired' | 'consumed'
+  brand_id: string
+  brand_name: string | null
+  from_agent: boolean
+  client_name: string | null
+  prompt: string | null
+  provider: string | null
+  platform_preset: string | null
+  logo_mode: string | null
+  created_at: string
+  expires_at: string
+  decided_at: string | null
+}

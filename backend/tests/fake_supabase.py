@@ -5,6 +5,9 @@ the behaviours the real client has: ``maybe_single`` returns ``None`` when no
 row matches, writes return the affected rows, storage keeps bytes by path.
 """
 
+import hashlib
+import json
+import re
 import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -559,8 +562,120 @@ class FakeSupabase:
         requests[:] = keep
         return purged
 
+    # --- Charge Confirmation: mirrors supabase/migrations/00027_charge_confirmation.sql
+
+    @staticmethod
+    def duplicate_charge_fingerprint(prompt, provider, platform_preset, logo_mode):
+        normalized = re.sub(r"\s+", " ", prompt.strip())
+        canonical = json.dumps([normalized, provider, platform_preset, logo_mode], ensure_ascii=False)
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+    def record_uncertain_outcome(self, generation, user_id, recorded_at=None):
+        """What the 00027 trigger does when a Generation becomes an Uncertain Outcome."""
+        self.tables.setdefault("duplicate_charge_fingerprints", []).append({
+            "generation_id": generation["id"],
+            "user_id": user_id,
+            "brand_id": generation["brand_id"],
+            "fingerprint": self.duplicate_charge_fingerprint(
+                generation["prompt"], generation["provider"],
+                generation["platform_preset"], generation["logo_mode"],
+            ),
+            "recorded_at": _iso(recorded_at or _now()),
+        })
+
+    def _confirmation_gate(self, p):
+        """None to go ahead, or the outcome row that stops the reservation."""
+        def stop(outcome, confirmation):
+            return [{"outcome": outcome, "request_id": None, "generation_id": None,
+                     "state": None, "confirmation_id": confirmation["id"]}]
+
+        confirmations = self.tables.setdefault("charge_confirmations", [])
+        confirmation = next(
+            (c for c in confirmations
+             if c["user_id"] == p["p_user_id"] and c["idempotency_key"] == p["p_idempotency_key"]),
+            None,
+        )
+        if confirmation is not None:
+            if (confirmation["request_fingerprint"] != p["p_fingerprint"]
+                    or confirmation["agent_connection_id"] != p.get("p_agent_connection_id")):
+                return stop("conflict", confirmation)
+            if confirmation["state"] in ("pending", "approved") and _ts(confirmation["expires_at"]) <= _now():
+                confirmation.update(state="expired", pending_request=None)
+            if confirmation["state"] == "pending":
+                return stop("confirmation_required", confirmation)
+            if confirmation["state"] == "declined":
+                return stop("confirmation_declined", confirmation)
+            if confirmation["state"] != "approved":
+                return stop("confirmation_expired", confirmation)
+            confirmation.update(state="consumed", consumed_at=_iso(_now()))
+            return None
+        fingerprint = self.duplicate_charge_fingerprint(
+            p["p_prompt"], p["p_provider"], p["p_platform_preset"], p["p_logo_mode"]
+        )
+        cutoff = _now() - timedelta(days=30)
+        match = next(
+            (f for f in self.tables.setdefault("duplicate_charge_fingerprints", [])
+             if f["user_id"] == p["p_user_id"] and f["brand_id"] == p["p_brand_id"]
+             and f["fingerprint"] == fingerprint and _ts(f["recorded_at"]) >= cutoff),
+            None,
+        )
+        if match is None:
+            return None
+        confirmation = {
+            "id": str(uuid4()),
+            "user_id": p["p_user_id"],
+            "agent_connection_id": p.get("p_agent_connection_id"),
+            "idempotency_key": p["p_idempotency_key"],
+            "request_fingerprint": p["p_fingerprint"],
+            "brand_id": p["p_brand_id"],
+            "uncertain_generation_id": match["generation_id"],
+            "state": "pending",
+            "pending_request": {
+                "prompt": p["p_prompt"], "provider": p["p_provider"],
+                "platform_preset": p["p_platform_preset"], "logo_mode": p["p_logo_mode"],
+                "source": p["p_source"], "client_name": p.get("p_client_name"),
+            },
+            "created_at": _iso(_now()),
+            "expires_at": _iso(_now() + timedelta(hours=24)),
+            "decided_at": None,
+            "consumed_at": None,
+        }
+        confirmations.append(confirmation)
+        return stop("confirmation_required", confirmation)
+
+    def _rpc_decide_charge_confirmation(self, p_user, p_confirmation, p_approve):
+        confirmation = next(
+            (c for c in self.tables.setdefault("charge_confirmations", [])
+             if c["id"] == str(p_confirmation) and c["user_id"] == str(p_user)),
+            None,
+        )
+        if confirmation is None:
+            return "not_found"
+        if confirmation["state"] == "pending" and _ts(confirmation["expires_at"]) <= _now():
+            confirmation.update(state="expired", decided_at=_iso(_now()), pending_request=None)
+            return "expired"
+        if confirmation["state"] != "pending":
+            return confirmation["state"]
+        state = "approved" if p_approve else "declined"
+        confirmation.update(state=state, decided_at=_iso(_now()), pending_request=None)
+        return state
+
+    def _rpc_purge_charge_confirmations(self):
+        now = _now()
+        cutoff = now - timedelta(days=30)
+        confirmations = self.tables.setdefault("charge_confirmations", [])
+        for c in confirmations:
+            if c["state"] in ("pending", "approved") and _ts(c["expires_at"]) <= now:
+                c.update(state="expired", decided_at=c.get("decided_at") or _iso(now), pending_request=None)
+        keep = [c for c in confirmations if _ts(c.get("decided_at") or c["created_at"]) >= cutoff]
+        purged = len(confirmations) - len(keep)
+        confirmations[:] = keep
+        fingerprints = self.tables.setdefault("duplicate_charge_fingerprints", [])
+        fingerprints[:] = [f for f in fingerprints if _ts(f["recorded_at"]) >= cutoff]
+        return purged
+
     def _reserve_generation_request(self, p):
-        """Mirrors supabase/migrations/00018_generation_requests.sql."""
+        """Mirrors reserve_generation_request in 00018, with the 00027 gate."""
         requests = self.tables.setdefault("generation_requests", [])
         cutoff = datetime.now(UTC) - timedelta(days=30)
         requests[:] = [
@@ -591,6 +706,9 @@ class FakeSupabase:
                     "state": existing["state"],
                 }
             ]
+        stopped = self._confirmation_gate(p)
+        if stopped is not None:
+            return stopped
         generation_id = str(uuid4())
         request = {
             "id": str(uuid4()),

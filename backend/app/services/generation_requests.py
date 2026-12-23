@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 
+from app.config import settings
 from app.core.supabase import get_service_client
 from app.services.errors import ConflictError, ValidationError
 
@@ -21,14 +22,19 @@ MAX_KEY_LENGTH = 255
 RESERVED = "reserved"
 REPLAY = "replay"
 CONFLICT = "conflict"
+# Charge Confirmation outcomes (ADR 0005). None of them reserves anything.
+CONFIRMATION_REQUIRED = "confirmation_required"
+CONFIRMATION_DECLINED = "confirmation_declined"
+CONFIRMATION_EXPIRED = "confirmation_expired"
 
 
 @dataclass(frozen=True)
 class Reservation:
     outcome: str
-    request_id: str
-    generation_id: str
-    state: str
+    request_id: str | None
+    generation_id: str | None
+    state: str | None
+    confirmation_id: str | None = None
 
 
 def _plain(value) -> str:
@@ -108,6 +114,7 @@ def reserve(
     source: str,
     client_name: str | None,
     client_version: str | None,
+    agent_connection_id: str | None = None,
 ) -> Reservation:
     """Atomically reserve the key and create its pending Generation, or report the existing request."""
     rows = (
@@ -129,18 +136,55 @@ def reserve(
                 "p_source": source,
                 "p_client_name": client_name,
                 "p_client_version": client_version,
+                "p_agent_connection_id": agent_connection_id,
             },
         )
         .execute()
         .data
     )
     row = rows[0]
+    return reservation_from_row(row)
+
+
+def reservation_from_row(row: dict) -> Reservation:
     return Reservation(
         outcome=row["outcome"],
-        request_id=row["request_id"],
-        generation_id=row["generation_id"],
-        state=row["state"],
+        request_id=row.get("request_id"),
+        generation_id=row.get("generation_id"),
+        state=row.get("state"),
+        confirmation_id=row.get("confirmation_id"),
     )
+
+
+def confirmation_url(confirmation_id: str) -> str:
+    return f"{settings.WEB_APP_URL.rstrip('/')}/account/confirmations/{confirmation_id}"
+
+
+def raise_if_confirmation_needed(reservation: Reservation) -> None:
+    """Raise when the Charge Confirmation gate stopped this request (ADR 0005)."""
+    if reservation.outcome == CONFIRMATION_REQUIRED:
+        raise ConflictError(
+            "CONFIRMATION_REQUIRED",
+            "This request may repeat a provider charge that Basar couldn't confirm. "
+            "Ask the user to approve it in Basar, then send it again with the same "
+            "idempotency key. The approval expires after 24 hours.",
+            details={
+                "confirmation_id": reservation.confirmation_id,
+                "confirmation_url": confirmation_url(reservation.confirmation_id),
+            },
+        )
+    if reservation.outcome == CONFIRMATION_DECLINED:
+        raise ConflictError(
+            "CONFIRMATION_DECLINED",
+            "The user declined this paid attempt. Use a new idempotency key to ask again.",
+            details={"confirmation_id": reservation.confirmation_id},
+        )
+    if reservation.outcome == CONFIRMATION_EXPIRED:
+        raise ConflictError(
+            "CONFIRMATION_EXPIRED",
+            "The confirmation for this paid attempt expired. Use a new idempotency key to ask again.",
+            details={"confirmation_id": reservation.confirmation_id},
+        )
 
 
 def raise_if_conflict(reservation: Reservation) -> None:

@@ -51,3 +51,24 @@ select to_regprocedure('public.fail_generation(uuid,uuid,text,text,text,boolean)
 ```
 
 New provider limits use `PROVIDER_RATE_LIMITED` when the documented rejection establishes no charge. If billing is uncertain, the Generation records `PROVIDER_OUTCOME_UNKNOWN` with provider-limit context. `RATE_LIMITED` remains reserved for Agent Allowance denials without a Generation. Verify with faked provider responses only.
+
+## Charge Confirmation (00027)
+
+Apply migration 00027 **before deploying the backend that calls the 15-argument `reserve_generation_request`**. The migration:
+
+- records a duplicate-charge fingerprint (a hash of Brand, normalised prompt, provider, Platform Preset and Logo Mode, never the prompt) for every Uncertain Outcome, kept for 30 days even if the Generation is deleted;
+- backfills fingerprints for Uncertain Outcomes completed in the last 30 days;
+- adds `charge_confirmations`, gates matching requests in `reserve_generation_request`, and lets the worker sweep expire undecided confirmations after 24 hours and purge records after 30 days.
+
+Set `WEB_APP_URL` on the backend to the web app's public origin (for example `https://app.example.com`). The approval link sent to agents and the web app is `{WEB_APP_URL}/account/confirmations/{id}`; it defaults to `http://localhost:3001`.
+
+Verify the backfill:
+
+```sql
+select count(*) from public.duplicate_charge_fingerprints;
+select count(*) from public.generations
+ where status = 'failed' and error_code = 'PROVIDER_OUTCOME_UNKNOWN'
+   and completed_at > now() - interval '30 days';
+```
+
+The first count should be at least the second.

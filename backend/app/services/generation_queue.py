@@ -141,6 +141,11 @@ def purge_requests() -> int:
     return int(_rpc("purge_generation_requests", {}) or 0)
 
 
+def purge_charge_confirmations() -> int:
+    """Expire undecided Charge Confirmations and purge those past 30 days."""
+    return int(_rpc("purge_charge_confirmations", {}) or 0)
+
+
 # --- in-process signalling -------------------------------------------------
 
 
