@@ -46,3 +46,11 @@ Enable MCP_GENERATION_ENABLED only after verifying the worker and applying migra
 Call list_generation_options first. Use a new idempotency key per intentional Generation and reuse it for retries for 30 days after completion. The server waits up to MCP_GENERATION_WAIT_SECONDS (40 by default). Poll get_generation for pending or processing results. A timeout does not cancel work. Web requests return GENERATION_PENDING after 120 seconds if the queue is still processing. Retry with the original key. Deleting a queued Generation releases its running slot but preserves hourly and daily usage. A confirmed pre-dispatch cancellation refunds Agent Allowance. On PROVIDER_OUTCOME_UNKNOWN ask the user before trying a new key because billing may have occurred. If previews do not render, follow the signed URL.
 
 For each client, record the client version, issuer, granted permissions, and whether the preview renders. Check hidden Brands, pagination, repeated keys, the hourly and daily caps, and disconnect while a job is queued. Use a fake provider for crash recovery and spending tests. Real-client compatibility is pending until these steps are exercised.
+
+## Rate limits
+
+- `RATE_LIMITED` is Basar's Agent Allowance denial. No Generation was reserved. Respect the returned retry-after hint.
+- `PROVIDER_RATE_LIMITED` means the provider reported an account or quota limit and a documented HTTP rejection established that the request was not billed. Check the provider account, limits and billing. The dispatched attempt still counts against Agent Allowance.
+- If the provider reported a limit after Dispatch but billing could not be ruled out, the tool returns `PROVIDER_OUTCOME_UNKNOWN` with provider-limit context and `requires_user_confirmation: true`. Ask before another paid attempt. Never automatically retry the provider with a new key.
+
+Both the error code and Generation ID (when a Generation was reserved) are available in the tool's text and structured error content. See the [Gemini billing FAQ](https://aistudio.google.com/docs/billing#am-i-charged-for-failed-requests) and [OpenAI 429 guidance](https://help.openai.com/en/articles/5955604-troubleshooting-api-rate-limits-and-429-errors).

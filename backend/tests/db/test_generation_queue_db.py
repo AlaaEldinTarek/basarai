@@ -1,10 +1,39 @@
 """The Generation queue in PostgreSQL: claim, lease, dispatch, completion, recovery."""
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
 
 LEASE_SECONDS = 60
+
+
+def test_legacy_provider_rate_limit_records_become_uncertain(db):
+    _clear_queue(db)
+    user, brand = _user_and_brand(db)
+    legacy_id = _enqueue(db, user, brand)
+    job = _claim(db)
+    assert job["id"] == legacy_id and _dispatch(db, job)
+    assert _fail(db, job, "RATE_LIMITED")
+    unrelated_id = _enqueue(db, user, brand)
+    job = _claim(db)
+    assert job["id"] == unrelated_id and _dispatch(db, job)
+    assert _fail(db, job, "CONTENT_POLICY")
+    before = _generation(db, legacy_id)
+    request_before = _request_state(db, legacy_id)
+    migration = (
+        Path(__file__).resolve().parents[3]
+        / "supabase" / "migrations" / "00026_provider_rate_limit.sql"
+    )
+    with db.transaction():
+        db.execute(migration.read_text())
+    after = _generation(db, legacy_id)
+    assert after["error_code"] == "PROVIDER_OUTCOME_UNKNOWN"
+    assert "Agent Allowance" in after["error_message"] and "may have been charged" in after["error_message"]
+    for field in ("status", "prompt", "image_path", "dispatched_at", "completed_at"):
+        assert after[field] == before[field]
+    assert _request_state(db, legacy_id) == request_before
+    assert _generation(db, unrelated_id)["error_code"] == "CONTENT_POLICY"
 
 
 def _user_and_brand(db):

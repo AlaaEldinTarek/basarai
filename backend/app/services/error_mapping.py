@@ -3,9 +3,10 @@ from google.genai import errors as genai_errors
 
 ERROR_USER_MESSAGES: dict[str, str] = {
     "INVALID_KEY":           "Your provider key was rejected. Please check your keys.",
-    "RATE_LIMITED":          (
-        "The provider is rate-limiting your account or its quota is used up. "
-        "Try again in a moment, or check your provider plan and billing."
+    "PROVIDER_RATE_LIMITED": (
+        "The provider has reported a rate or quota limit. "
+        "Check your provider account, limits and billing. "
+        "Basar's Agent Allowance was not the cause."
     ),
     "CONTENT_POLICY":        "The provider refused this prompt due to its content policy. Please try a different description.",
     "TIMEOUT":               "The request took too long to complete. Please try again.",
@@ -31,12 +32,12 @@ def _classify_gemini_error(exc: genai_errors.APIError) -> tuple[str, str]:
 
     if status == 401 or "api key not valid" in text or "api_key_invalid" in text:
         return _result("INVALID_KEY")
+    if status == 429 or "resource_exhausted" in text:
+        return _result("PROVIDER_RATE_LIMITED")
     if status == 403:
         if any(word in text for word in _KEY_WORDS) or "permission_denied" in text:
             return _result("INVALID_KEY")
         return _result("PROVIDER_CLIENT_ERROR")
-    if status == 429 or "resource_exhausted" in text:
-        return _result("RATE_LIMITED")
     if status == 408 or "deadline_exceeded" in text:
         return _result("TIMEOUT")
     if 400 <= status < 500:
@@ -44,6 +45,25 @@ def _classify_gemini_error(exc: genai_errors.APIError) -> tuple[str, str]:
             return _result("CONTENT_POLICY")
         return _result("PROVIDER_CLIENT_ERROR")
     return _result("PROVIDER_SERVER_ERROR")
+
+
+def provider_rate_limit_is_confirmed_rejection(exc: Exception) -> bool:
+    """Gemini documents no token charges for an actual HTTP 4xx/5xx response.
+
+    A status-like exception without an HTTP response cannot establish billing.
+    OpenAI does not document the same blanket guarantee for image requests.
+    https://aistudio.google.com/docs/billing#am-i-charged-for-failed-requests
+    """
+    if not isinstance(exc, genai_errors.APIError):
+        return False
+    status = getattr(exc.response, "status_code", None)
+    return isinstance(status, int) and 400 <= status < 600
+
+
+PROVIDER_RATE_LIMIT_UNCERTAIN_MESSAGE = (
+    ERROR_USER_MESSAGES["PROVIDER_RATE_LIMITED"]
+    + " You may have been charged. Confirm before trying again."
+)
 
 
 def describe_provider_error(exc: Exception) -> str:
@@ -79,7 +99,7 @@ def classify_provider_error(exc: Exception) -> tuple[str, str]:
                 return ("INVALID_KEY", ERROR_USER_MESSAGES["INVALID_KEY"])
             return ("PROVIDER_CLIENT_ERROR", ERROR_USER_MESSAGES["PROVIDER_CLIENT_ERROR"])
         if status == 429:
-            return ("RATE_LIMITED", ERROR_USER_MESSAGES["RATE_LIMITED"])
+            return _result("PROVIDER_RATE_LIMITED")
         if status in (400, 422):
             body = exc.response.text.lower() if exc.response is not None else ""
             if "policy" in body or "safety" in body or "blocked" in body:

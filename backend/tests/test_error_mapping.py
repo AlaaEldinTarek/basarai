@@ -17,7 +17,7 @@ def _status_error(code: int, body: str = "") -> httpx.HTTPStatusError:
 
 def test_all_error_codes_have_messages():
     expected_codes = {
-        "INVALID_KEY", "RATE_LIMITED", "CONTENT_POLICY", "TIMEOUT",
+        "INVALID_KEY", "PROVIDER_RATE_LIMITED", "CONTENT_POLICY", "TIMEOUT",
         "NETWORK", "EMPTY_RESPONSE", "PROVIDER_CLIENT_ERROR", "PROVIDER_SERVER_ERROR",
     }
     assert expected_codes.issubset(ERROR_USER_MESSAGES.keys())
@@ -43,7 +43,16 @@ def test_401_is_invalid_key():
 
 def test_429_is_rate_limited():
     code, _ = classify_provider_error(_status_error(429))
-    assert code == "RATE_LIMITED"
+    assert code == "PROVIDER_RATE_LIMITED"
+
+
+@pytest.mark.parametrize("error_code", ["insufficient_quota", "credit_balance_exhausted", "project_spend_limit_exceeded"])
+def test_openai_quota_errors_are_provider_rate_limits(error_code):
+    code, message = classify_provider_error(
+        _status_error(429, '{"error":{"code":"' + error_code + '"}}')
+    )
+    assert code == "PROVIDER_RATE_LIMITED"
+    assert "Agent Allowance" in message
 
 
 def test_400_with_policy_body_is_content_policy():
@@ -77,7 +86,7 @@ def _gemini_error(code: int, status: str, message: str) -> genai_errors.APIError
     [
         (400, "INVALID_ARGUMENT", "API key not valid. Please pass a valid API key.", "INVALID_KEY"),
         (403, "PERMISSION_DENIED", "Method doesn't allow unregistered callers.", "INVALID_KEY"),
-        (429, "RESOURCE_EXHAUSTED", "You exceeded your current quota.", "RATE_LIMITED"),
+        (429, "RESOURCE_EXHAUSTED", "You exceeded your current quota.", "PROVIDER_RATE_LIMITED"),
         (400, "INVALID_ARGUMENT", "Request blocked by safety filters.", "CONTENT_POLICY"),
         (400, "FAILED_PRECONDITION", "User location is not supported for the API use.", "PROVIDER_CLIENT_ERROR"),
         (404, "NOT_FOUND", "models/x is not found for API version v1beta.", "PROVIDER_CLIENT_ERROR"),

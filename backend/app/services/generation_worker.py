@@ -26,7 +26,11 @@ from app.core.supabase import get_service_client
 from app.core.vault import read_secret
 from app.models.generation import LogoModeEnum, ProviderEnum
 from app.services import generation_queue
-from app.services.error_mapping import classify_provider_error
+from app.services.error_mapping import (
+    PROVIDER_RATE_LIMIT_UNCERTAIN_MESSAGE,
+    classify_provider_error,
+    provider_rate_limit_is_confirmed_rejection,
+)
 from app.services.errors import ValidationError
 from app.services.generation_queue import ClaimedGeneration
 from app.services.generations import (
@@ -137,13 +141,25 @@ async def _call_provider(run_blocking, plan: GenerationPlan, api_key: str, full_
         raise
     except Exception as exc:
         code, user_msg = classify_provider_error(exc)
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
         logger.warning(
-            "provider error mapped to %s generation_id=%s provider=%s",
+            "provider error mapped to %s generation_id=%s provider=%s http_status=%s",
             code, generation_id, plan.provider.value,
+            status if isinstance(status, int) else "unknown",
         )
-        headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
+        headers = getattr(response, "headers", {}) or {}
         request_id = headers.get("x-request-id") or getattr(exc, "request_id", None)
-        raise ProviderError(code, user_msg, request_id if isinstance(request_id, str) else None) from exc
+        raise ProviderError(
+            code,
+            user_msg,
+            request_id if isinstance(request_id, str) else None,
+            confirmed_rejection=(
+                code == "PROVIDER_RATE_LIMITED"
+                and plan.provider is ProviderEnum.gemini
+                and provider_rate_limit_is_confirmed_rejection(exc)
+            ),
+        ) from exc
 
 
 def _discard(paths: list[str]) -> None:
@@ -265,6 +281,11 @@ class Worker:
             except ProviderError as exc:
                 if exc.code in {"TIMEOUT", "NETWORK", "PROVIDER_SERVER_ERROR"}:
                     await self._blocking(self._fail, job, "PROVIDER_OUTCOME_UNKNOWN", "You may have been charged. Confirm before trying again.", exc.request_id)
+                elif exc.code == "PROVIDER_RATE_LIMITED" and not exc.confirmed_rejection:
+                    await self._blocking(
+                        self._fail, job, "PROVIDER_OUTCOME_UNKNOWN",
+                        PROVIDER_RATE_LIMIT_UNCERTAIN_MESSAGE, exc.request_id,
+                    )
                 else:
                     await self._blocking(self._fail, job, exc.code, exc.user_message, exc.request_id)
                 return

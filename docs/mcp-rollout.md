@@ -39,3 +39,9 @@ select to_regprocedure('public.mark_generation_dispatched(uuid,uuid,uuid,uuid)')
 Keep the old servers drained. Confirm the worker starts, existing history is readable, private links work and logos load. If images were copied, run `python -m app.scripts.migrate_generations_to_private` from `backend/` only after verifying the new app. This removes verified public copies. Check for zero remaining public Generation objects. Never remove the logo bucket.
 
 Resume web writes on the new version only. Follow [MCP setup](mcp.md) before enabling agent access or spending. If the cutover fails, keep writes paused and preserve both copies. An old build cannot read private-only images. Reconcile dispatched Generations before any rollback or retry.
+
+## Provider rate-limit follow-up (00026)
+
+Apply migration 00026 on the target database as part of the provider rate-limit release. It reclassifies legacy failed Generations with `RATE_LIMITED` to `PROVIDER_OUTCOME_UNKNOWN` because the old error mapper did not record the provider HTTP response needed to confirm no billing. Generation content, status, timestamps, Dispatch markers and Agent Allowance reservations are preserved. Verify that no failed Generation retains the legacy code.
+
+New provider limits use `PROVIDER_RATE_LIMITED` when the documented rejection establishes no charge. If billing is uncertain, the Generation records `PROVIDER_OUTCOME_UNKNOWN` with provider-limit context. `RATE_LIMITED` remains reserved for Agent Allowance denials without a Generation. Verify with faked provider responses only.

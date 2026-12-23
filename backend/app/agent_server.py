@@ -39,7 +39,7 @@ def failure(code, message, retryable=False, **extra):
     return CallToolResult(
         isError=True,
         structuredContent=body,
-        content=[TextContent(type="text", text=message)],
+        content=[TextContent(type="text", text=json.dumps(body, ensure_ascii=False))],
     )
 
 
@@ -86,7 +86,8 @@ async def execute_tool(ctx, name, handler, request_id, **kwargs):
         if body.get("error_code") == "PROVIDER_OUTCOME_UNKNOWN":
             return failure(
                 "PROVIDER_OUTCOME_UNKNOWN",
-                "Your provider may have charged you. Ask before starting a new paid attempt.",
+                body.get("error_message")
+                or "Your provider may have charged you. Ask before starting a new paid attempt.",
                 requires_user_confirmation=True,
                 provider_request_id=body.get("provider_request_id"),
                 generation_id=body["id"],
@@ -96,7 +97,7 @@ async def execute_tool(ctx, name, handler, request_id, **kwargs):
             return failure(
                 body.get("error_code") or "GENERATION_FAILED",
                 body["error_message"]
-                if body.get("error_code") == "CANCELLED_BEFORE_DISPATCH"
+                if body.get("error_code") in {"CANCELLED_BEFORE_DISPATCH", "PROVIDER_RATE_LIMITED"}
                 else "Generation failed.",
                 idempotency_replay=body.get("idempotency_replay", False),
                 generation_id=body["id"],

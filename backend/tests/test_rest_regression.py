@@ -10,6 +10,7 @@ import re
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from google.genai import errors as genai_errors
 from PIL import Image
 
 from app.core.auth import User, get_current_user
@@ -366,6 +367,48 @@ def test_generate_provider_error_is_502_and_marks_failed(api, db, monkeypatch):
     row = _new_generation(db)
     assert row["status"] == "failed"
     assert row["error_code"] == "CONTENT_POLICY"
+
+
+@pytest.mark.parametrize(
+    ("provider", "has_http_response", "expected_code"),
+    [
+        ("gemini", True, "PROVIDER_RATE_LIMITED"),
+        ("gemini", False, "PROVIDER_OUTCOME_UNKNOWN"),
+        ("openai", True, "PROVIDER_OUTCOME_UNKNOWN"),
+    ],
+)
+def test_provider_rate_limit_preserves_billing_uncertainty(
+    api, db, monkeypatch, provider, has_http_response, expected_code
+):
+    db.tables["provider_keys"][0]["provider"] = provider
+    calls = []
+    response = httpx.Response(
+        429, request=httpx.Request("POST", "https://provider.example"),
+    )
+
+    def gemini(**_kwargs):
+        calls.append(1)
+        raise genai_errors.ClientError(
+            429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "private details"}},
+            response if has_http_response else None,
+        )
+
+    async def openai(**_kwargs):
+        calls.append(1)
+        response.raise_for_status()
+
+    patch_everywhere(monkeypatch, "gemini_generate", gemini)
+    patch_everywhere(monkeypatch, "openai_generate", openai)
+    resp = _generate(api, provider=provider)
+    _error(resp, 502, expected_code)
+    message = resp.json()["error"]["message"]
+    assert "Agent Allowance" in message and "provider account" in message
+    assert "private details" not in message
+    assert ("may have been charged" in message) == (expected_code == "PROVIDER_OUTCOME_UNKNOWN")
+    row = _new_generation(db)
+    assert row["status"] == "failed" and row["dispatched_at"]
+    assert row["error_code"] == expected_code and row["error_message"] == message
+    assert len(calls) == 1
 
 
 def test_generate_unexpected_provider_exception_is_classified(api, db, monkeypatch):
