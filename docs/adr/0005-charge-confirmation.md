@@ -20,7 +20,7 @@ The match uses a duplicate-charge fingerprint kept separate from the idempotency
 - When this ships, Basar backfills fingerprints for existing Uncertain Outcomes from the last 30 days wherever their inputs are still stored.
 - A fingerprint is kept for the 30-day window even if its Generation or Brand is deleted afterwards, so deleting an Uncertain Outcome cannot skip confirmation. Like the idempotency record, it holds no prompt text.
 
-**Which provider errors count as an Uncertain Outcome.** A provider error after Dispatch rules out billing only where the provider documents that it does. Gemini documents that errors returned with an HTTP response aren't billed, so those fail as `PROVIDER_RATE_LIMITED` (or their own code) and need no confirmation. OpenAI documents no such guarantee, so every OpenAI rate, quota or billing error after Dispatch is an Uncertain Outcome. So are errors without a provider response.
+**Which provider errors count as an Uncertain Outcome.** A provider error after Dispatch rules out billing only where the provider documents that it does. Gemini documents that errors returned with an HTTP response aren't billed, so a Gemini rate or quota error with a response fails as `PROVIDER_RATE_LIMITED` and needs no confirmation. Other Gemini errors after Dispatch, such as 5xx, stay Uncertain Outcomes until we decide otherwise. OpenAI documents no such guarantee, so every OpenAI rate, quota or billing error after Dispatch is an Uncertain Outcome. So are errors without a provider response.
 
 **Over MCP:**
 - The request returns `CONFIRMATION_REQUIRED` with a link to the web app, and reserves nothing.
