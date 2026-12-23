@@ -1,6 +1,6 @@
 alter table public.generations
   add column provider_rate_limited boolean not null default false,
-  add constraint chk_provider_rate_limited
+  add constraint chk_generations_provider_rate_limited
     check (not provider_rate_limited or (
       status = 'failed' and dispatched_at is not null and error_code is not null
       and error_code in ('PROVIDER_RATE_LIMITED', 'PROVIDER_OUTCOME_UNKNOWN')

@@ -42,7 +42,7 @@ Resume web writes on the new version only. Follow [MCP setup](mcp.md) before ena
 
 ## Provider rate-limit follow-up (00026)
 
-Apply migration 00026 on the target database as part of the provider rate-limit release. It adds the stored `provider_rate_limited` cause and reclassifies legacy failed Generations with `RATE_LIMITED` and a recorded Dispatch marker to `PROVIDER_OUTCOME_UNKNOWN` because the old error mapper did not record the provider HTTP response needed to confirm no billing. Generation content, status, timestamps except `updated_at`, Dispatch markers and Agent Allowance reservations are preserved. Legacy records with no Dispatch marker retain their historical codes. Verify that no Dispatch-marked failed Generation retains the legacy code.
+Apply migration 00026 on the target database **before deploying the new worker**. The new worker passes the cause to the six-argument failure RPC. Against the old schema its failure writes would fail, leaving recovery to classify an otherwise confirmed Gemini rejection as an Uncertain Outcome. It adds the stored `provider_rate_limited` cause and reclassifies legacy failed Generations with `RATE_LIMITED` and a recorded Dispatch marker to `PROVIDER_OUTCOME_UNKNOWN` because the old error mapper did not record the provider HTTP response needed to confirm no billing. Generation content, status, timestamps except `updated_at`, Dispatch markers and Agent Allowance reservations are preserved. Legacy records with no Dispatch marker retain their historical codes. Verify that no Dispatch-marked failed Generation retains the legacy code.
 
 ```sql
 select count(*) from public.generations

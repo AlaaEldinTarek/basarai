@@ -76,9 +76,11 @@ def _classify_gemini_error(exc: genai_errors.APIError) -> tuple[str, str]:
 
 
 def _provider_rate_limit_billing_ruled_out(exc: Exception, provider: str) -> bool:
-    """Gemini documents no token charges for an actual HTTP 4xx/5xx response.
+    """For a Gemini rate or quota error, an actual HTTP error response rules out billing.
 
-    A status-like exception without an HTTP response cannot establish billing.
+    This applies only to provider rate-limit classification. Other errors retain
+    the conservative post-Dispatch policy. A status-like exception without an
+    HTTP response cannot establish billing.
     OpenAI does not document the same blanket guarantee for image requests.
     https://aistudio.google.com/docs/billing#am-i-charged-for-failed-requests
     """
