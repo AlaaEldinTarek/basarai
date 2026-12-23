@@ -3,17 +3,12 @@ import logging
 
 import httpx
 
+from app.services.provider_sizes import openai_size_for
 from app.services.providers.base import ProviderError, ProviderResult
 
 logger = logging.getLogger(__name__)
 
 OPENAI_IMAGES_URL = "https://api.openai.com/v1/images/generations"
-
-
-def _openai_size(width: int, height: int) -> str:
-    if width == height:
-        return "1024x1024"
-    return "1536x1024" if width > height else "1024x1536"
 
 
 async def openai_generate(
@@ -32,7 +27,7 @@ async def openai_generate(
             json={
                 "model": model,
                 "prompt": prompt,
-                "size": _openai_size(width, height),
+                "size": openai_size_for(model, width, height),
                 "n": 1,
             },
         )

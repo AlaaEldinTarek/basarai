@@ -11,6 +11,7 @@ provider response bodies.
 """
 
 import asyncio
+import dataclasses
 import logging
 import os
 import socket
@@ -298,6 +299,10 @@ class Worker:
             else:
                 self._fail(job, exc.code, exc.message)
             return
+        # Dispatch the model this Generation recorded when it was queued, not
+        # today's default, so a job queued before a model change keeps both
+        # its label and its size rules (ADR 0007).
+        plan = dataclasses.replace(plan, model=row["model"])
 
         try:
             full_prompt = compose_full_prompt(
