@@ -34,6 +34,7 @@ from app.services.generation_queue import ClaimedGeneration
 from app.services.generations import (
     GenerationPlan,
     generations_bucket,
+    is_missing_object_error,
     store_preview,
     validate_generation_request,
 )
@@ -45,8 +46,16 @@ from app.services.prompt_composer import (
     compose_full_prompt,
 )
 from app.services.providers.base import ProviderError, ProviderResult
-from app.services.providers.gemini_image import gemini_generate
-from app.services.providers.openai_image import openai_generate
+from app.services.providers.gemini_image import (
+    gemini_edit,
+    gemini_edit_too_large,
+    gemini_generate,
+)
+from app.services.providers.openai_image import (
+    openai_edit,
+    openai_edit_too_large,
+    openai_generate,
+)
 from app.services.watermark import apply_watermark
 
 logger = logging.getLogger(__name__)
@@ -55,6 +64,11 @@ PROVIDER_TIMEOUT_SECONDS = 120.0
 LOCAL_STEP_ATTEMPTS = 3
 LOCAL_STEP_DELAYS = (0.5, 2.0)
 _LOGO_MODES_NEEDING_LOGO = (LogoModeEnum.watermark, LogoModeEnum.both)
+
+# Variations and Edits send their Based-On Generation's clean image (ADR 0006).
+_IMAGE_BASED_KINDS = ("variation", "edit")
+SOURCE_IMAGE_UNAVAILABLE = ("SOURCE_IMAGE_UNAVAILABLE", "The earlier image is no longer available.")
+REQUEST_TOO_LARGE = ("REQUEST_TOO_LARGE", "The image is too large to send to the provider.")
 
 
 def _event(name: str, job_id: str, **fields) -> None:
@@ -106,23 +120,28 @@ def _brand_kit_context(brand_id, brand_name: str) -> BrandContext | None:
     )
 
 
-async def _call_provider(run_blocking, plan: GenerationPlan, api_key: str, full_prompt: str, generation_id) -> ProviderResult:
-    """One provider call. Provider SDK retries are off, so this is the only attempt."""
+async def _call_provider(
+    run_blocking, plan: GenerationPlan, api_key: str, full_prompt: str, generation_id,
+    source_image: bytes | None = None,
+) -> ProviderResult:
+    """One provider call. Provider SDK retries are off, so this is the only attempt.
+
+    With a source image it is an edit of that image; otherwise a new image.
+    """
     try:
         if plan.provider is ProviderEnum.openai:
-            return await asyncio.wait_for(
-                openai_generate(
-                    api_key=api_key,
-                    prompt=full_prompt,
-                    width=plan.width,
-                    height=plan.height,
-                    model=plan.model,
-                ),
-                timeout=PROVIDER_TIMEOUT_SECONDS,
+            size = {"width": plan.width, "height": plan.height}
+            call = (
+                openai_generate(api_key=api_key, prompt=full_prompt, model=plan.model, **size)
+                if source_image is None
+                else openai_edit(api_key=api_key, prompt=full_prompt, image_bytes=source_image,
+                                 model=plan.model, **size)
             )
+            return await asyncio.wait_for(call, timeout=PROVIDER_TIMEOUT_SECONDS)
+        gemini = partial(gemini_generate) if source_image is None else partial(gemini_edit, image_bytes=source_image)
         return await asyncio.wait_for(
             run_blocking(
-                gemini_generate,
+                gemini,
                 api_key=api_key,
                 prompt=full_prompt,
                 aspect_ratio=plan.aspect_ratio,
@@ -172,6 +191,45 @@ def _store_clean_copy(job: ClaimedGeneration, image_path: str, clean_bytes: byte
         _event("clean_copy_failed", job.id, error=type(exc).__name__)
         return None
     return clean_path
+
+
+def _clean_source_image(brand_id: str, based_on_generation_id) -> bytes | None:
+    """The Based-On Generation's clean image, or None if it has none any more.
+
+    That is its private clean copy, or its original when no watermark was
+    applied. A watermarked original is never sent (ADR 0006). Storage
+    errors other than a missing object propagate as transient failures.
+    """
+    if based_on_generation_id is None:
+        return None
+    result = (
+        get_service_client()
+        .table("generations")
+        .select("status, image_path, clean_image_path, clean_image_available")
+        .eq("id", str(based_on_generation_id))
+        .eq("brand_id", str(brand_id))
+        .maybe_single()
+        .execute()
+    )
+    source = None if result is None else result.data
+    if not source or source["status"] != "succeeded" or not source.get("clean_image_available"):
+        return None
+    path = source.get("clean_image_path") or source.get("image_path")
+    if not path:
+        return None
+    try:
+        return generations_bucket().download(path)
+    except Exception as exc:
+        if is_missing_object_error(exc):
+            return None
+        raise
+
+
+def _edit_too_large(plan: GenerationPlan, full_prompt: str, source_image: bytes) -> bool:
+    """Whether the actual edit request exceeds the provider's documented limit."""
+    if plan.provider is ProviderEnum.openai:
+        return openai_edit_too_large(source_image)
+    return gemini_edit_too_large(prompt=full_prompt, image_bytes=source_image, aspect_ratio=plan.aspect_ratio)
 
 
 def _discard(paths: list[str]) -> None:
@@ -303,11 +361,11 @@ class Worker:
             prepared = await self._blocking(self._prepare, job)
             if prepared is None:
                 return
-            brand, plan, api_key, full_prompt = prepared
+            brand, plan, api_key, full_prompt, source_image = prepared
             if not await self._blocking(self._dispatch, job, plan):
                 return
             try:
-                result = await _call_provider(self._blocking, plan, api_key, full_prompt, job.id)
+                result = await _call_provider(self._blocking, plan, api_key, full_prompt, job.id, source_image)
             except ProviderError as exc:
                 await self._blocking(
                     self._fail, job, exc.code, exc.user_message, exc.request_id,
@@ -333,14 +391,7 @@ class Worker:
                 logo_mode=row["logo_mode"],
             )
         except ValidationError as exc:
-            if job.source in ("mcp", "api"):
-                cancelled = get_service_client().rpc("cancel_agent_claim", {
-                    "p_generation_id": job.id, "p_lease_id": job.lease_id, "p_reason": exc.code,
-                }).execute()
-                if cancelled.data:
-                    _event("cancel", job.id, reason=exc.code)
-            else:
-                self._fail(job, exc.code, exc.message)
+            self._cancel_before_dispatch(job, exc.code, exc.message)
             return
         # Dispatch the model this Generation recorded when it was queued, not
         # today's default, so a job queued before a model change keeps both
@@ -361,6 +412,10 @@ class Worker:
                 brand_has_logo=plan.brand_has_logo,
             )
             api_key = read_secret(plan.active_key["vault_secret_id"])
+            image_based = row.get("based_on_kind") in _IMAGE_BASED_KINDS
+            source_image = (
+                _clean_source_image(job.brand_id, row.get("based_on_generation_id")) if image_based else None
+            )
         except Exception:
             logger.warning("worker preparation failed generation_id=%s", job.id)
             if job.source in ("mcp", "api"):
@@ -368,7 +423,25 @@ class Worker:
             self._fail(job, "INTERNAL_ERROR", "Internal error")
             return
 
-        return brand, plan, api_key, full_prompt
+        if image_based:
+            if source_image is None:
+                self._cancel_before_dispatch(job, *SOURCE_IMAGE_UNAVAILABLE)
+                return
+            if _edit_too_large(plan, full_prompt, source_image):
+                self._cancel_before_dispatch(job, *REQUEST_TOO_LARGE)
+                return
+        return brand, plan, api_key, full_prompt, source_image
+
+    def _cancel_before_dispatch(self, job: ClaimedGeneration, code: str, message: str) -> None:
+        """End an undispatched job; an agent's Agent Allowance charge is refunded."""
+        if job.source in ("mcp", "api"):
+            cancelled = get_service_client().rpc("cancel_agent_claim", {
+                "p_generation_id": job.id, "p_lease_id": job.lease_id, "p_reason": code,
+            }).execute()
+            if cancelled.data:
+                _event("cancel", job.id, reason=code)
+        else:
+            self._fail(job, code, message)
 
     def _dispatch(self, job: ClaimedGeneration, plan: GenerationPlan) -> bool:
         if not generation_queue.mark_dispatched(job, plan.active_key):
