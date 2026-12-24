@@ -9,7 +9,16 @@ from fastapi.responses import JSONResponse
 
 from app import agent_server
 from app.config import settings
-from app.routers import admin, brands, generations, health, keys, kit, me
+from app.routers import (
+    admin,
+    brands,
+    charge_confirmations,
+    generations,
+    health,
+    keys,
+    kit,
+    me,
+)
 from app.services import generation_queue
 from app.services.errors import ServiceError
 from app.services.generation_worker import Worker
@@ -76,6 +85,7 @@ app.include_router(brands.router)
 app.include_router(keys.router)
 app.include_router(kit.router)
 app.include_router(generations.router)
+app.include_router(charge_confirmations.router)
 
 agent_server.install(app)
 
@@ -101,6 +111,7 @@ async def service_error_handler(request: Request, exc: ServiceError):
         status_code=exc.status_code,
         content={
             "error": {
+                **exc.details,
                 "code": exc.code,
                 "message": exc.message,
                 "request_id": str(uuid4()),

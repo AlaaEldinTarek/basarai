@@ -130,7 +130,14 @@ async def execute_tool(ctx, name, handler, request_id, **kwargs):
             e.code, e.message, True, retry_after_seconds=e.retry_after_seconds
         )
     except ServiceError as e:
-        return failure(e.code, e.message, e.status_code >= 500)
+        # A Charge Confirmation's link must reach agents that only read text.
+        return failure(
+            e.code,
+            e.message,
+            e.status_code >= 500 or e.code == "CONFIRMATION_REQUIRED",
+            include_details=bool(e.details),
+            **e.details,
+        )
     except InputError:
         return failure("VALIDATION_ERROR", "Invalid arguments")
     except Exception as exc:
@@ -225,7 +232,7 @@ def register(server):
             logo_mode: LogoModeEnum = LogoModeEnum.none,
             include_preview: bool = True,
         ) -> CallToolResult:
-            """May charge your OpenAI or Google account. Reuse the same key on retry. Keys persist for 30 days after completion. Ask before retrying an uncertain charge."""
+            """May charge your OpenAI or Google account. Reuse the same key on retry. Keys persist for 30 days after completion. Ask before retrying an uncertain charge. On CONFIRMATION_REQUIRED, send the user the confirmation_url and retry with the same key after they approve."""
             return await invoke(
                 ctx,
                 "generate_image",

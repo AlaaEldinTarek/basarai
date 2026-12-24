@@ -200,6 +200,7 @@ def test_agent_worker_replay(transport, monkeypatch, fault, inline_generation_wo
                 "p_client_version": connection["client_version"],
                 "p_idempotency_key": params["p_key"],
                 "p_fingerprint": params["p_fingerprint"],
+                "p_agent_connection_id": params["p_connection"],
                 **{"p_" + k: v for k, v in params["p_input"].items()},
             }
         )[0]
