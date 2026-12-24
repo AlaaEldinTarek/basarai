@@ -26,6 +26,8 @@ CONFLICT = "conflict"
 CONFIRMATION_REQUIRED = "confirmation_required"
 CONFIRMATION_DECLINED = "confirmation_declined"
 CONFIRMATION_EXPIRED = "confirmation_expired"
+# The Brand was deleted or changed hands after the caller's ownership check.
+NOT_FOUND = "NOT_FOUND"
 
 
 @dataclass(frozen=True)

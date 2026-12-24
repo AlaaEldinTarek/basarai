@@ -132,12 +132,15 @@ $$;
 
 -- Deleting a Brand cancels its undecided and unused confirmations and drops
 -- their prompt. The tombstone keeps the key spent; the prompt-free
--- duplicate-charge fingerprint is untouched.
+-- duplicate-charge fingerprint is untouched. A confirmation that had already
+-- expired keeps its expiry as its end, so deletion never extends retention.
+-- reserve_generation_request holds the Brand row FOR SHARE, so no confirmation
+-- can be created for a Brand while or after it is deleted.
 create function public.cancel_brand_charge_confirmations() returns trigger
 language plpgsql security definer set search_path = public as $$
 begin
   update charge_confirmations
-  set state = 'cancelled', decided_at = now(), pending_request = null
+  set state = 'cancelled', decided_at = least(expires_at, now()), pending_request = null
   where brand_id = old.id and state in ('pending', 'approved');
   return null;
 end;
@@ -173,6 +176,9 @@ $$;
 -- They are checked only once the request would really reserve, so replays and
 -- confirmation outcomes are reported even at the cap, and an approval that
 -- hits the cap stays approved for a later attempt ('RATE_LIMITED').
+-- A new request for a Brand the user no longer owns returns 'NOT_FOUND'; the
+-- Brand row stays locked FOR SHARE until commit, so a concurrent deletion
+-- waits for this reservation or this reservation sees the Brand gone.
 drop function public.reserve_generation_request(UUID, TEXT, TEXT, UUID, TEXT, TEXT, TEXT, TEXT, INT, INT, TEXT, TEXT, TEXT, TEXT);
 create function public.reserve_generation_request(
   p_user_id uuid,
@@ -219,6 +225,12 @@ begin
     return query select
       case when v_request.fingerprint = p_fingerprint then 'replay' else 'conflict' end,
       v_request.id, v_request.generation_id, v_request.state, null::uuid, null::int;
+    return;
+  end if;
+
+  perform 1 from brands b where b.id = p_brand_id and b.owner_user_id = p_user_id for share;
+  if not found then
+    return query select 'NOT_FOUND'::text, null::uuid, null::uuid, null::text, null::uuid, null::int;
     return;
   end if;
 

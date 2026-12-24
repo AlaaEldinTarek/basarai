@@ -725,6 +725,11 @@ class FakeSupabase:
                     "state": existing["state"],
                 }
             ]
+        owned = any(b["id"] == p["p_brand_id"] and b.get("owner_user_id") == p["p_user_id"]
+                    for b in self.tables.get("brands", []))
+        if not owned:
+            return [{"outcome": "NOT_FOUND", "request_id": None, "generation_id": None,
+                     "state": None, "confirmation_id": None}]
         stopped = self._confirmation_gate(p)
         if stopped is not None:
             return stopped

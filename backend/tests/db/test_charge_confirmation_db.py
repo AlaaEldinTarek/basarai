@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -250,8 +251,8 @@ def test_deleting_the_brand_cancels_confirmations_and_drops_their_prompts(db, ac
         assert decide(db, account, confirmation_id) == "not_found"
     assert confirmation(db, declined)["state"] == "declined"
     assert count(db, "duplicate_charge_fingerprints", generation_id=generation_id) == 1
-    # The tombstone keeps the key spent.
-    assert reserve(db, account, "pending", fingerprint="b" * 64)["outcome"] == "confirmation_expired"
+    assert reserve(db, account, "pending", fingerprint="b" * 64)["outcome"] == "NOT_FOUND"
+    assert count(db, "charge_confirmations", idempotency_key="pending") == 1  # the key's tombstone
 
 
 def test_confirmation_outcomes_are_reported_when_agent_allowance_is_full(db, account):
@@ -334,3 +335,78 @@ def test_an_unswept_confirmation_stops_holding_its_key_after_30_days(db, account
     assert again["outcome"] == "confirmation_required"  # a fresh request, not a spent key
     assert again["confirmation_id"] != old
     assert count(db, "charge_confirmations", id=old) == 0
+
+
+def test_a_request_after_the_brand_was_deleted_creates_no_confirmation(db, account):
+    generation_id = uncertain_outcome(db, account)
+    db.execute("delete from brands where id=%s", (account[2],))
+
+    result = reserve(db, account, "fresh", fingerprint="b" * 64)
+
+    assert result["outcome"] == "NOT_FOUND"
+    assert count(db, "charge_confirmations", user_id=account[0]) == 0
+    assert count(db, "duplicate_charge_fingerprints", generation_id=generation_id) == 1
+
+
+def wait_for_lock_wait(db, timeout=10):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        waiting = db.execute(
+            "select count(*) from pg_stat_activity where wait_event_type='Lock' and datname=current_database()"
+        ).fetchone()[0]
+        if waiting:
+            return
+        sleep(0.05)
+    raise AssertionError("the other transaction never waited")
+
+
+def test_a_brand_deletion_waits_for_a_reservation_and_then_cancels_it(connect, db, account):
+    uncertain_outcome(db, account)
+    reserving = connect()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with reserving.transaction():
+            confirmation_id = reserve(reserving, account, "racing", fingerprint="b" * 64)["confirmation_id"]
+            deletion = pool.submit(lambda: connect().execute("delete from brands where id=%s", (account[2],)))
+            wait_for_lock_wait(db)
+            assert not deletion.done()
+        deletion.result(timeout=10)
+
+    row = confirmation(db, confirmation_id)
+    assert (row["state"], row["pending_request"]) == ("cancelled", None)
+
+
+def test_a_reservation_waits_for_a_brand_deletion_and_then_finds_no_brand(connect, db, account):
+    uncertain_outcome(db, account)
+    deleting = connect()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with deleting.transaction():
+            deleting.execute("delete from brands where id=%s", (account[2],))
+            reservation = pool.submit(lambda: reserve(connect(), account, "racing", fingerprint="b" * 64))
+            wait_for_lock_wait(db)
+            assert not reservation.done()
+        result = reservation.result(timeout=10)
+
+    assert result["outcome"] == "NOT_FOUND"
+    assert count(db, "charge_confirmations", user_id=account[0], idempotency_key="racing") == 0
+
+
+def test_deleting_a_brand_keeps_the_expiry_of_overdue_confirmations(db, account):
+    uncertain_outcome(db, account)
+    pending = reserve(db, account, "pending", fingerprint="b" * 64)["confirmation_id"]
+    approved = reserve(db, account, "approved", fingerprint="b" * 64)["confirmation_id"]
+    decide(db, account, approved)
+    # Never swept: both expired 31 days ago.
+    db.execute(
+        "update charge_confirmations set expires_at=now()-interval '31 days' where id in (%s,%s)",
+        (pending, approved),
+    )
+
+    db.execute("delete from brands where id=%s", (account[2],))
+    for confirmation_id in (pending, approved):
+        row = confirmation(db, confirmation_id)
+        assert row["state"] == "cancelled"
+        assert row["decided_at"] == row["expires_at"]
+        assert row["pending_request"] is None
+
+    db.execute("select purge_charge_confirmations()")
+    assert count(db, "charge_confirmations", user_id=account[0]) == 0

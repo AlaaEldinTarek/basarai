@@ -35,6 +35,7 @@ from app.services.errors import (
     NotFoundError,
     UpstreamError,
     ValidationError,
+    brand_not_found,
 )
 from app.services.presets import (
     MODEL_FOR_PROVIDER,
@@ -429,6 +430,8 @@ async def generate(
         client_name=client_name,
         client_version=client_version,
     )
+    if reservation.outcome == generation_requests.NOT_FOUND:
+        raise brand_not_found()
     generation_requests.raise_if_confirmation_needed(reservation, key)
     if reservation.outcome != generation_requests.RESERVED:
         return await _replay(reservation, brand_id, brand_name)
