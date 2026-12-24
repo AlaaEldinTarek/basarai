@@ -124,11 +124,16 @@ export type PlatformPreset =
   | 'youtube_thumbnail'
   | 'youtube_banner'
 
+export type BasedOnKind = 'reuse' | 'variation' | 'edit'
+
 export interface GenerateRequest {
   prompt: string
   provider: Provider
   platform_preset: PlatformPreset
   logo_mode: LogoMode
+  /** The earlier Generation of the same Brand this one is made from (ADR 0006). */
+  based_on_generation_id?: string
+  kind?: 'reuse'
 }
 
 export interface GenerationResponse {
@@ -147,6 +152,9 @@ export interface GenerationResponse {
   error_message: string | null
   created_at: string
   completed_at: string | null
+  /** Null once the Based-On Generation is deleted; the kind stays. */
+  based_on_generation_id: string | null
+  based_on_kind: BasedOnKind | null
 }
 
 export type GenerationHistoryStatus = 'succeeded' | 'failed'

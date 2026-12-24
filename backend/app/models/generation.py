@@ -1,8 +1,9 @@
 from datetime import datetime
 from enum import Enum
 from typing import Literal
+from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class ProviderEnum(str, Enum):
@@ -49,11 +50,31 @@ class PlatformPresetEnum(str, Enum):
     youtube_banner = "youtube_banner"
 
 
+class BasedOnKindEnum(str, Enum):
+    """How a Generation relates to its Based-On Generation (ADR 0006)."""
+
+    reuse = "reuse"
+    variation = "variation"
+    edit = "edit"
+
+
 class GenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=3, max_length=4000)
     provider: ProviderEnum
     platform_preset: PlatformPresetEnum
     logo_mode: LogoModeEnum = LogoModeEnum.none
+    # A Reuse of an earlier Generation of the same Brand. Only "reuse" for now;
+    # it is the default kind when a Based-On Generation is given.
+    based_on_generation_id: UUID | None = None
+    kind: Literal["reuse"] | None = None
+
+    @model_validator(mode="after")
+    def default_kind(self):
+        if self.kind is not None and self.based_on_generation_id is None:
+            raise ValueError("kind needs based_on_generation_id")
+        if self.based_on_generation_id is not None and self.kind is None:
+            self.kind = "reuse"
+        return self
 
     @field_validator("prompt")
     @classmethod
@@ -82,6 +103,8 @@ class GenerationResponse(BaseModel):
     error_message: str | None
     created_at: datetime
     completed_at: datetime | None
+    based_on_generation_id: str | None = None
+    based_on_kind: BasedOnKindEnum | None = None
 
 
 class GenerationHistoryStatusEnum(str, Enum):
@@ -130,3 +153,5 @@ class GenerationDetailResponse(BaseModel):
     error_message: str | None
     created_at: datetime
     completed_at: datetime | None
+    based_on_generation_id: str | None = None
+    based_on_kind: BasedOnKindEnum | None = None

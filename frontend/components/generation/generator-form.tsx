@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import Link from 'next/link'
 import { Download, Loader2, Sparkles } from 'lucide-react'
 import { useActiveKeys } from '@/hooks/use-active-keys'
 import { useGenerate } from '@/hooks/use-generate'
@@ -10,18 +11,29 @@ import { PromptInput } from '@/components/generation/prompt-input'
 import { ProviderSelector } from '@/components/generation/provider-selector'
 import { CanvasStage } from '@/components/generation/canvas-stage'
 import { ErrorMessage } from '@/components/generation/error-message'
+import { BasedOnLink } from '@/components/generation/based-on-link'
 import { Button } from '@/components/ui/button'
+import { Notice } from '@/components/ui/notice'
+import { apiRequest } from '@/lib/api'
 import { downloadImageFile } from '@/lib/download'
 import { PLATFORM_PRESETS } from '@/lib/presets'
-import type { LogoMode, PlatformPreset, Provider } from '@/types'
+import type { GenerationDetail, LogoMode, PlatformPreset, Provider } from '@/types'
 
 interface GeneratorFormProps {
   brandId: string
   brandName: string
   brandHasLogo: boolean
+  /** Start from an earlier Generation's inputs as editable defaults (Reuse). */
+  reuseGenerationId?: string
 }
 
-export function GeneratorForm({ brandId, brandName, brandHasLogo }: GeneratorFormProps) {
+type ReuseState =
+  | { status: 'none' }
+  | { status: 'loading' }
+  | { status: 'ready'; source: GenerationDetail }
+  | { status: 'unavailable' }
+
+export function GeneratorForm({ brandId, brandName, brandHasLogo, reuseGenerationId }: GeneratorFormProps) {
   const [prompt, setPrompt] = useState('')
   const [provider, setProvider] = useState<Provider>('openai')
   const [preset, setPreset] = useState<PlatformPreset>('instagram_post')
@@ -30,8 +42,35 @@ export function GeneratorForm({ brandId, brandName, brandHasLogo }: GeneratorFor
   const [downloading, setDownloading] = useState(false)
   const [downloadError, setDownloadError] = useState<string | null>(null)
 
+  const [reuse, setReuse] = useState<ReuseState>(
+    reuseGenerationId ? { status: 'loading' } : { status: 'none' },
+  )
+
   const { activeKeys, loading: keysLoading } = useActiveKeys(brandId)
   const { state, generate, reset } = useGenerate(brandId)
+
+  // Reuse copies the earlier inputs as editable defaults; today's Brand Kit
+  // applies when the new Generation runs (ADR 0006).
+  useEffect(() => {
+    if (!reuseGenerationId) return
+    let cancelled = false
+    apiRequest<GenerationDetail>(`/brands/${brandId}/generations/${reuseGenerationId}`)
+      .then((source) => {
+        if (cancelled) return
+        setPrompt(source.prompt)
+        setProvider(source.provider)
+        setPreset(source.platform_preset)
+        setLogoMode(source.logo_mode)
+        setProviderInitialized(true)
+        setReuse({ status: 'ready', source })
+      })
+      .catch(() => {
+        if (!cancelled) setReuse({ status: 'unavailable' })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [brandId, reuseGenerationId])
 
   useEffect(() => {
     setProviderInitialized(false)
@@ -58,6 +97,7 @@ export function GeneratorForm({ brandId, brandName, brandHasLogo }: GeneratorFor
     (provider === 'gemini' && activeKeys.geminiActive)
   const generateDisabled =
     submitting ||
+    reuse.status === 'loading' ||
     trimmedLen < 3 ||
     trimmedLen > 4000 ||
     !hasActiveKey
@@ -80,6 +120,9 @@ export function GeneratorForm({ brandId, brandName, brandHasLogo }: GeneratorFor
       provider,
       platform_preset: preset,
       logo_mode: logoMode,
+      ...(reuse.status === 'ready'
+        ? { based_on_generation_id: reuse.source.id, kind: 'reuse' as const }
+        : {}),
     })
   }
 
@@ -113,6 +156,30 @@ export function GeneratorForm({ brandId, brandName, brandHasLogo }: GeneratorFor
             Describe the image. Basar paints it in <bdi>{brandName}</bdi>&apos;s voice.
           </p>
         </div>
+        {reuse.status === 'ready' && (
+          <Notice className="shrink-0">
+            <span>
+              Reusing{' '}
+              <Link href={`/${brandId}/history/${reuse.source.id}`}>a generation from{' '}
+                {new Date(reuse.source.created_at).toLocaleDateString()}
+              </Link>
+              . Change anything before you generate.
+            </span>{' '}
+            <button
+              type="button"
+              className="underline"
+              onClick={() => setReuse({ status: 'none' })}
+              disabled={submitting}
+            >
+              Start fresh
+            </button>
+          </Notice>
+        )}
+        {reuse.status === 'unavailable' && (
+          <Notice variant="danger" className="shrink-0">
+            That generation is no longer available to reuse.
+          </Notice>
+        )}
         <div className="shrink-0">
           <PromptInput value={prompt} onChange={setPrompt} disabled={submitting} />
         </div>
@@ -178,6 +245,7 @@ export function GeneratorForm({ brandId, brandName, brandHasLogo }: GeneratorFor
           </Button>
         </div>
         {downloadError && <p className="text-[12px] text-destructive">{downloadError}</p>}
+        {result?.based_on_kind && <BasedOnLink brandId={brandId} generation={result} />}
       </div>
     </div>
   )

@@ -270,6 +270,13 @@ class _Query:
                         self._store.tables[child] = [
                             r for r in self._store.tables[child] if r.get("brand_id") not in gone
                         ]
+            if self._table == "generations":
+                # ON DELETE SET NULL on based_on_generation_id (00028); the kind stays.
+                gone = {r["id"] for r in matched}
+                for g in self._store.tables.get("generations", []):
+                    if g.get("based_on_generation_id") in gone:
+                        g["based_on_generation_id"] = None
+            if self._table == "brands":
                 # cancel_brand_charge_confirmations trigger in 00027.
                 for c in self._store.tables.get("charge_confirmations", []):
                     if c["brand_id"] in gone and c["state"] in ("pending", "approved"):
@@ -604,7 +611,18 @@ class FakeSupabase:
         """None to go ahead, or the outcome row that stops the reservation."""
         def stop(outcome, confirmation):
             return [{"outcome": outcome, "request_id": None, "generation_id": None,
-                     "state": None, "confirmation_id": confirmation["id"]}]
+                     "state": None, "confirmation_id": confirmation["id"] if confirmation else None}]
+
+        # 00028: checked after recorded outcomes, before any approval is asked for or used.
+        based_on, based_on_missing = None, False
+        if p.get("p_based_on_generation_id"):
+            based_on = next(
+                (g for g in self.tables.get("generations", [])
+                 if g["id"] == p["p_based_on_generation_id"] and g["brand_id"] == p["p_brand_id"]
+                 and g["status"] in ("succeeded", "failed")),
+                None,
+            )
+            based_on_missing = based_on is None
 
         confirmations = self.tables.setdefault("charge_confirmations", [])
         retention = _now() - timedelta(days=30)
@@ -623,24 +641,31 @@ class FakeSupabase:
                     or confirmation["agent_connection_id"] != p.get("p_agent_connection_id")):
                 return stop("conflict", confirmation)
             self._expire_confirmations([confirmation])
-            if confirmation["state"] == "pending":
-                return stop("confirmation_required", confirmation)
             if confirmation["state"] == "declined":
                 return stop("confirmation_declined", confirmation)
-            if confirmation["state"] != "approved":
+            if confirmation["state"] not in ("pending", "approved"):
                 return stop("confirmation_expired", confirmation)
+            if based_on_missing:
+                return stop("BASED_ON_NOT_FOUND", None)
+            if confirmation["state"] == "pending":
+                return stop("confirmation_required", confirmation)
             confirmation.update(state="consumed", consumed_at=_iso(_now()))
             return None
+        if based_on_missing:
+            return stop("BASED_ON_NOT_FOUND", None)
         fingerprint = self.duplicate_charge_fingerprint(
             p["p_prompt"], p["p_provider"], p["p_platform_preset"], p["p_logo_mode"]
         )
         cutoff = _now() - timedelta(days=30)
-        match = next(
-            (f for f in self.tables.setdefault("duplicate_charge_fingerprints", [])
-             if f["user_id"] == p["p_user_id"] and f["brand_id"] == p["p_brand_id"]
-             and f["fingerprint"] == fingerprint and _ts(f["recorded_at"]) >= cutoff),
-            None,
-        )
+        if based_on and based_on["status"] == "failed" and based_on.get("error_code") == "PROVIDER_OUTCOME_UNKNOWN":
+            match = {"generation_id": based_on["id"]}  # always, whatever the inputs (00028)
+        else:
+            match = next(
+                (f for f in self.tables.setdefault("duplicate_charge_fingerprints", [])
+                 if f["user_id"] == p["p_user_id"] and f["brand_id"] == p["p_brand_id"]
+                 and f["fingerprint"] == fingerprint and _ts(f["recorded_at"]) >= cutoff),
+                None,
+            )
         if match is None:
             return None
         confirmation = {
@@ -649,6 +674,7 @@ class FakeSupabase:
             "agent_connection_id": p.get("p_agent_connection_id"),
             "idempotency_key": p["p_idempotency_key"],
             "request_fingerprint": p["p_fingerprint"],
+            "argument_fingerprint": p.get("p_argument_fingerprint"),
             "brand_id": p["p_brand_id"],
             "uncertain_generation_id": match["generation_id"],
             "state": "pending",
@@ -656,6 +682,8 @@ class FakeSupabase:
                 "prompt": p["p_prompt"], "provider": p["p_provider"],
                 "platform_preset": p["p_platform_preset"], "logo_mode": p["p_logo_mode"],
                 "source": p["p_source"], "client_name": p.get("p_client_name"),
+                "based_on_generation_id": p.get("p_based_on_generation_id"),
+                "based_on_kind": p.get("p_based_on_kind"),
             },
             "created_at": _iso(_now()),
             "expires_at": _iso(_now() + timedelta(hours=24)),
@@ -664,6 +692,26 @@ class FakeSupabase:
         }
         confirmations.append(confirmation)
         return stop("confirmation_required", confirmation)
+
+    def _rpc_recorded_charge_confirmation_outcome(self, p_user, p_key, p_fingerprint, p_agent_connection_id):
+        """recorded_charge_confirmation_outcome in 00028: read-only."""
+        c = next(
+            (c for c in self.tables.get("charge_confirmations", [])
+             if c["user_id"] == p_user and c["idempotency_key"] == p_key),
+            None,
+        )
+        if c is None or self._confirmation_ended_at(c) < _now() - timedelta(days=30):
+            return []
+        if (p_fingerprint not in (c["request_fingerprint"], c.get("argument_fingerprint"))
+                or c["agent_connection_id"] != p_agent_connection_id):
+            return [{"outcome": "conflict", "confirmation_id": c["id"]}]
+        if c["state"] == "declined":
+            return [{"outcome": "confirmation_declined", "confirmation_id": c["id"]}]
+        if c["state"] in ("expired", "cancelled") or (
+            c["state"] in ("pending", "approved") and _ts(c["expires_at"]) <= _now()
+        ):
+            return [{"outcome": "confirmation_expired", "confirmation_id": c["id"]}]
+        return []
 
     def _rpc_decide_charge_confirmation(self, p_user, p_confirmation, p_approve):
         confirmation = next(
@@ -734,11 +782,21 @@ class FakeSupabase:
         if stopped is not None:
             return stopped
         generation_id = str(uuid4())
+        consumed = next(
+            (c for c in self.tables.get("charge_confirmations", [])
+             if c["user_id"] == p["p_user_id"] and c["idempotency_key"] == p["p_idempotency_key"]
+             and c["state"] == "consumed"),
+            None,
+        )
+        argument_fingerprints = [p.get("p_argument_fingerprint")]
+        if consumed is not None and consumed.get("argument_fingerprint") not in argument_fingerprints:
+            argument_fingerprints.append(consumed.get("argument_fingerprint"))
         request = {
             "id": str(uuid4()),
             "user_id": p["p_user_id"],
             "idempotency_key": p["p_idempotency_key"],
             "fingerprint": p["p_fingerprint"],
+            "argument_fingerprints": [f for f in argument_fingerprints if f is not None],
             "brand_id": p["p_brand_id"],
             "generation_id": generation_id,
             "state": "pending",
@@ -761,6 +819,8 @@ class FakeSupabase:
                 "source": p["p_source"],
                 "client_name": p.get("p_client_name"),
                 "client_version": p.get("p_client_version"),
+                "based_on_generation_id": p.get("p_based_on_generation_id"),
+                "based_on_kind": p.get("p_based_on_kind"),
                 "provider_request_id": None,
                 "image_path": None,
                 "error_code": None,

@@ -3,6 +3,7 @@
 import json
 import logging
 from time import monotonic
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -91,6 +92,21 @@ async def execute_tool(ctx, name, handler, request_id, **kwargs):
             message = "Your provider may have charged you. Ask before starting a new paid attempt."
             if provider_rate_limited and body.get("error_message"):
                 message = body["error_message"]
+            if name != "generate_image":
+                # A read: keep the authorized Generation (prompt, settings,
+                # lineage) so it can be reused, with the charge warning beside it.
+                body.update(
+                    warning_code="PROVIDER_OUTCOME_UNKNOWN",
+                    warning=message,
+                    requires_user_confirmation=True,
+                )
+                return CallToolResult(
+                    structuredContent=body,
+                    content=[
+                        TextContent(type="text", text=message),
+                        TextContent(type="text", text=json.dumps(body, ensure_ascii=False)),
+                    ],
+                )
             return failure(
                 "PROVIDER_OUTCOME_UNKNOWN",
                 message,
@@ -226,13 +242,15 @@ def register(server):
             ctx: Context,
             brand_id: UUID,
             idempotency_key: str,
-            prompt: str,
-            provider: ProviderEnum,
-            platform_preset: PlatformPresetEnum,
-            logo_mode: LogoModeEnum = LogoModeEnum.none,
+            prompt: str | None = None,
+            provider: ProviderEnum | None = None,
+            platform_preset: PlatformPresetEnum | None = None,
+            logo_mode: LogoModeEnum | None = None,
             include_preview: bool = True,
+            based_on_generation_id: UUID | None = None,
+            kind: Literal["reuse"] | None = None,
         ) -> CallToolResult:
-            """May charge your OpenAI or Google account. Reuse the same key on retry. Keys persist for 30 days after completion. Ask before retrying an uncertain charge. On CONFIRMATION_REQUIRED, send the user the confirmation_url and retry with the same key after they approve."""
+            """May charge your OpenAI or Google account. Reuse the same key on retry, with the same arguments. Keys persist for 30 days after completion. Ask before retrying an uncertain charge. On CONFIRMATION_REQUIRED, send the user the confirmation_url and retry with the same key after they approve. A new image needs prompt, provider and platform_preset (logo_mode defaults to none). To build on an earlier Generation of the same Brand, pass its id as based_on_generation_id with kind "reuse": any of prompt, provider, platform_preset and logo_mode you omit are copied from it, and the ones you pass replace them. Reusing an uncertain charge always needs the user's confirmation."""
             return await invoke(
                 ctx,
                 "generate_image",
@@ -244,6 +262,8 @@ def register(server):
                 platform_preset=platform_preset,
                 logo_mode=logo_mode,
                 include_preview=include_preview,
+                based_on_generation_id=based_on_generation_id,
+                kind=kind,
             )
 
 

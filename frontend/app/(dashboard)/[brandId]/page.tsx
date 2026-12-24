@@ -52,16 +52,21 @@ async function loadBrand(brandId: string): Promise<Brand> {
 
 export default async function BrandGeneratorPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ brandId: string }>
+  searchParams: Promise<{ reuse?: string | string[] }>
 }) {
   const { brandId } = await params
+  const { reuse } = await searchParams
   const brand = await loadBrand(brandId)
   return (
     <GeneratorForm
+      key={typeof reuse === 'string' ? reuse : 'new'}
       brandId={brandId}
       brandName={brand.name}
       brandHasLogo={Boolean(brand.logo_url)}
+      reuseGenerationId={typeof reuse === 'string' ? reuse : undefined}
     />
   )
 }
