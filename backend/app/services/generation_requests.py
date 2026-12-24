@@ -95,12 +95,13 @@ def find(user_id: str, key: str, fingerprint_: str) -> Reservation | None:
     """The live request for this key, as a replay or conflict; None if there is none.
 
     It replays when the fingerprint matches the recorded effective inputs or,
-    for an MCP Reuse, the recorded arguments as sent.
+    for an MCP Reuse, any recorded arguments as sent: the reserving call's and
+    those of the call that asked for the confirmation it used.
     """
     result = (
         get_service_client()
         .table("generation_requests")
-        .select("id, fingerprint, argument_fingerprint, generation_id, state, finished_at")
+        .select("id, fingerprint, argument_fingerprints, generation_id, state, finished_at")
         .eq("user_id", str(user_id))
         .eq("idempotency_key", key)
         .maybe_single()
@@ -110,7 +111,7 @@ def find(user_id: str, key: str, fingerprint_: str) -> Reservation | None:
         return None
     row = result.data
     return Reservation(
-        outcome=REPLAY if fingerprint_ in (row["fingerprint"], row.get("argument_fingerprint")) else CONFLICT,
+        outcome=REPLAY if fingerprint_ in (row["fingerprint"], *(row.get("argument_fingerprints") or [])) else CONFLICT,
         request_id=row["id"],
         generation_id=row["generation_id"],
         state=row["state"],

@@ -17,8 +17,11 @@ create index idx_generations_based_on on public.generations (based_on_generation
 -- omitted ones are copied from its Based-On Generation. An MCP Reuse also
 -- records a hash of the arguments as sent, so an exact retry still finds its
 -- recorded outcome once the Based-On Generation is deleted and the effective
--- inputs can no longer be worked out. Like the fingerprint it holds no prompt.
-alter table public.generation_requests add column argument_fingerprint text;
+-- inputs can no longer be worked out. A request that used an approved
+-- confirmation keeps both the confirmation's arguments and its own, so the
+-- call that asked and the call that consumed both replay. Like the
+-- fingerprint, these hashes hold no prompt.
+alter table public.generation_requests add column argument_fingerprints text[] not null default '{}';
 alter table public.charge_confirmations add column argument_fingerprint text;
 
 -- reserve_generation_request (00027) gains the Based-On Generation. It must be
@@ -180,8 +183,13 @@ begin
     where id = v_confirmation.id;
   end if;
 
-  insert into generation_requests (user_id, idempotency_key, fingerprint, argument_fingerprint, brand_id, generation_id)
-  values (p_user_id, p_idempotency_key, p_fingerprint, p_argument_fingerprint, p_brand_id, v_generation_id)
+  insert into generation_requests (user_id, idempotency_key, fingerprint, argument_fingerprints, brand_id, generation_id)
+  values (
+    p_user_id, p_idempotency_key, p_fingerprint,
+    array_remove(array[p_argument_fingerprint,
+      nullif(v_confirmation.argument_fingerprint, p_argument_fingerprint)], null),
+    p_brand_id, v_generation_id
+  )
   returning * into v_request;
 
   insert into generations (

@@ -289,3 +289,27 @@ def test_the_recorded_outcome_lookup_only_reads(db, account):
         "confirmation_expired",)
     assert db.execute("select state from charge_confirmations where id=%s", (pending,)).fetchone() == ("pending",)
     assert db.execute("select count(*), max(decided_at) from charge_confirmations").fetchone() == before
+
+
+def test_a_request_from_a_confirmation_keeps_both_argument_fingerprints(db, account):
+    uncertain = reserve(db, account, "kept-uncertain")["generation_id"]
+    make_uncertain(db, uncertain)
+    effective = fingerprint("kept-both", "Something new", "instagram_post", uncertain)
+
+    def call(arguments):
+        return db.execute(
+            "select * from reserve_generation_request(%s,'kept-both',%s,%s,'Something new','openai',"
+            "'gpt-image-2.6-flare','instagram_post',1080,1080,'none','mcp',null,null,null,null,null,null,%s,"
+            "'reuse',%s)",
+            (account[0], effective, account[2], uncertain, arguments),
+        ).fetchone()
+
+    asked = call("a" * 64)
+    decide(db, account, asked[4])
+    call("b" * 64)
+
+    row = db.execute(
+        "select fingerprint, argument_fingerprints from generation_requests "
+        "where user_id=%s and idempotency_key='kept-both'", (account[0],),
+    ).fetchone()
+    assert row == (effective, ["b" * 64, "a" * 64])

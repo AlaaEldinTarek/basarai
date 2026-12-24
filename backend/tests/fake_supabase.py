@@ -782,12 +782,21 @@ class FakeSupabase:
         if stopped is not None:
             return stopped
         generation_id = str(uuid4())
+        consumed = next(
+            (c for c in self.tables.get("charge_confirmations", [])
+             if c["user_id"] == p["p_user_id"] and c["idempotency_key"] == p["p_idempotency_key"]
+             and c["state"] == "consumed"),
+            None,
+        )
+        argument_fingerprints = [p.get("p_argument_fingerprint")]
+        if consumed is not None and consumed.get("argument_fingerprint") not in argument_fingerprints:
+            argument_fingerprints.append(consumed.get("argument_fingerprint"))
         request = {
             "id": str(uuid4()),
             "user_id": p["p_user_id"],
             "idempotency_key": p["p_idempotency_key"],
             "fingerprint": p["p_fingerprint"],
-            "argument_fingerprint": p.get("p_argument_fingerprint"),
+            "argument_fingerprints": [f for f in argument_fingerprints if f is not None],
             "brand_id": p["p_brand_id"],
             "generation_id": generation_id,
             "state": "pending",

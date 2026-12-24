@@ -497,3 +497,26 @@ def test_mcp_a_recorded_expiry_answers_an_exact_retry_after_the_source_is_delete
     assert gated["code"] == "CONFIRMATION_REQUIRED"
     # Expired more than 30 days ago: the record is past retention and no longer answers.
     assert result["structuredContent"]["code"] == "NOT_FOUND"
+
+
+@pytest.mark.parametrize("asked_with", ["shorthand", "explicit"])
+def test_mcp_the_asking_and_the_consuming_forms_both_replay_after_the_source_is_deleted(agent, asked_with):
+    client, fake = agent
+    inherited = _source_inputs(next(g for g in fake.tables["generations"] if g["id"] == UNCERTAIN_ID))
+    forms = {"shorthand": {}, "explicit": inherited}
+    consumed_with = "explicit" if asked_with == "shorthand" else "shorthand"
+
+    gated = _reuse_only(client, "both", based_on=UNCERTAIN_ID, **forms[asked_with])["structuredContent"]
+    fake._rpc_decide_charge_confirmation("mine", gated["confirmation_id"], True)
+    original = _reuse_only(client, "both", based_on=UNCERTAIN_ID, **forms[consumed_with])["structuredContent"]
+    fake.table("generations").delete().eq("id", UNCERTAIN_ID).execute()
+    replays = [_reuse_only(client, "both", based_on=UNCERTAIN_ID, **forms[form])["structuredContent"]
+               for form in ("shorthand", "explicit")]
+    changed = _reuse_only(client, "both", based_on=UNCERTAIN_ID, **{**inherited, "prompt": "Different"})
+
+    assert gated["code"] == "CONFIRMATION_REQUIRED"
+    assert not original.get("idempotency_replay")
+    for replay in replays:
+        assert (replay["generation_id"], replay["idempotency_replay"]) == (original["generation_id"], True)
+    assert changed["structuredContent"]["code"] == "IDEMPOTENCY_CONFLICT"
+    assert len(fake.tables["generation_requests"]) == 1
