@@ -1,0 +1,187 @@
+"""Clean images for Variation and Edit: the private copy from before the watermark (#39, ADR 0006)."""
+# ruff: noqa: F811
+
+import io
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app.config import settings
+from app.core.auth import User, get_current_user
+from app.main import app
+from app.services import brands as brand_service
+from app.services import generation_requests
+from app.services import generations as generation_service
+from app.services.generation_worker import clean_path_for
+from tests.fake_supabase import FakeStorageError
+from tests.test_generation_worker import (  # noqa: F401
+    BRAND_ID,
+    OWNER,
+    PRIVATE,
+    _row,
+    db,
+    provider,
+    worker,
+)
+
+LOGO_PATH = f"brands/{BRAND_ID}/logo.png"
+
+
+def _logo() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGBA", (16, 16), (0, 0, 255, 255)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+@pytest.fixture
+def logo(db):
+    db.tables["brands"][0]["logo_path"] = LOGO_PATH
+    db.bucket(settings.STORAGE_BUCKET)[LOGO_PATH] = _logo()
+
+
+def _enqueue(logo_mode, key="key-1"):
+    inputs = {"prompt": "A latte on a wooden table", "provider": "openai",
+              "platform_preset": "instagram_post", "logo_mode": logo_mode}
+    reservation = generation_requests.reserve(
+        OWNER, key, generation_requests.fingerprint(brand_id=BRAND_ID, **inputs), brand_id=BRAND_ID,
+        model="gpt-image-2", width=1080, height=1080, source="web", client_name=None, client_version=None,
+        **inputs,
+    )
+    return reservation.generation_id
+
+
+def _clean_objects(db):
+    return {path for path in db.bucket(PRIVATE) if path.endswith(".clean.png")}
+
+
+def _pixel(data: bytes, xy):
+    with Image.open(io.BytesIO(data)) as img:
+        return img.convert("RGB").getpixel(xy)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("logo_mode", ["none", "prompt"])
+async def test_an_unwatermarked_generation_uses_its_original_as_the_clean_image(db, provider, worker, logo, logo_mode):
+    generation_id = _enqueue(logo_mode)
+
+    await worker.run_once()
+
+    row = _row(db, generation_id)
+    assert row["status"] == "succeeded"
+    assert (row["clean_image_available"], row["clean_image_path"]) == (True, None)
+    assert _clean_objects(db) == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("logo_mode", ["watermark", "both"])
+async def test_a_watermarked_generation_keeps_a_private_copy_from_before_the_watermark(
+    db, provider, worker, logo, logo_mode,
+):
+    generation_id = _enqueue(logo_mode)
+
+    await worker.run_once()
+
+    row = _row(db, generation_id)
+    assert row["clean_image_path"] == clean_path_for(row["image_path"])
+    assert row["clean_image_available"] is True
+    stored = db.bucket(PRIVATE)
+    corner = (1080 - 30, 1080 - 30)  # inside the watermark, at the bottom right
+    assert _pixel(stored[row["image_path"]], corner) != (255, 0, 0)
+    assert _pixel(stored[row["clean_image_path"]], corner) == (255, 0, 0)
+    assert provider.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_clean_copy_leaves_a_succeeded_reuse_only_generation(db, provider, worker, logo, caplog):
+    caplog.set_level("INFO", logger="app.services.generation_worker")
+    db.upload_errors_by_suffix[".clean.png"] = FakeStorageError("storage hiccup")
+    generation_id = _enqueue("watermark")
+
+    await worker.run_once()
+
+    row = _row(db, generation_id)
+    assert row["status"] == "succeeded"
+    assert row["image_path"] in db.bucket(PRIVATE)
+    assert (row["clean_image_available"], row["clean_image_path"]) == (False, None)
+    assert _clean_objects(db) == set()
+    assert provider.calls == 1
+    assert "event=clean_copy_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_generation_removes_its_clean_copy(db, provider, worker, logo):
+    generation_id = _enqueue("watermark")
+    await worker.run_once()
+
+    generation_service.delete_generation(OWNER, BRAND_ID, generation_id)
+
+    assert db.bucket(PRIVATE) == {}
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_brand_removes_its_clean_copies(db, provider, worker, logo):
+    _enqueue("watermark")
+    await worker.run_once()
+
+    brand_service.delete_brand(OWNER, BRAND_ID, "Acme Coffee")
+
+    assert db.bucket(PRIVATE) == {}
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_removes_clean_copies_left_by_deleted_generations(db, worker):
+    generation_id = "20000000-0000-0000-0000-000000000001"
+    leftover = f"brands/{BRAND_ID}/generations/{generation_id}"
+    for suffix in (".png", ".preview.jpg", ".clean.png"):
+        db.bucket(PRIVATE)[leftover + suffix] = b"x"
+    db.tables["generation_cleanup"] = [{"generation_id": generation_id, "brand_id": BRAND_ID}]
+
+    await worker.sweep()
+
+    assert db.bucket(PRIVATE) == {}
+    assert db.tables["generation_cleanup"] == []
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_removes_clean_copies_of_deleted_brands(db, worker):
+    gone = "10000000-0000-0000-0000-0000000000ff"
+    db.bucket(PRIVATE)[f"brands/{gone}/generations/g1.clean.png"] = b"x"
+    kept = f"brands/{BRAND_ID}/generations/g2.clean.png"
+    db.bucket(PRIVATE)[kept] = b"x"
+
+    await worker.sweep()
+
+    assert set(db.bucket(PRIVATE)) == {kept}
+
+
+@pytest.mark.asyncio
+async def test_a_lost_lease_discards_the_clean_copy(db, provider, worker, logo, monkeypatch):
+    generation_id = _enqueue("watermark")
+    monkeypatch.setattr("app.services.generation_queue.complete", lambda *a, **k: False)
+
+    await worker.run_once()
+
+    assert _row(db, generation_id)["status"] == "processing"
+    assert _clean_objects(db) == set()
+
+
+@pytest.mark.asyncio
+async def test_no_api_returns_or_signs_the_clean_copy(db, provider, worker, logo, monkeypatch):
+    generation_id = _enqueue("watermark")
+    await worker.run_once()
+    clean_path = _row(db, generation_id)["clean_image_path"]
+    monkeypatch.setitem(app.dependency_overrides, get_current_user,
+                        lambda: User(id=OWNER, email="o@example.com"))
+    client = TestClient(app)
+
+    responses = [
+        client.get(f"/brands/{BRAND_ID}/generations/{generation_id}"),
+        client.get(f"/brands/{BRAND_ID}/generations"),
+    ]
+
+    for response in responses:
+        assert response.status_code == 200
+        assert "clean" not in response.text
+    assert db.signed_urls
+    assert all(path != clean_path and not path.endswith(".clean.png") for _bucket, path, _ in db.signed_urls)

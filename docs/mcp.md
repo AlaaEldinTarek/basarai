@@ -2,7 +2,7 @@
 
 Keep MCP_ENABLED false in production until private Generation storage has been migrated and verified. Start with a development environment and a disposable Brand.
 
-1. Apply the migrations through 00028 (including worker cleanup, provider rate-limit reclassification, Charge Confirmation and Based-On Generations) on the target environment. In Clerk Development open OAuth applications, then Scopes. Create and advertise brands:read (view Brands and Brand Kits), generations:read (view prompts and images) and generations:write (generate with your own OpenAI or Google account, charges may apply).
+1. Apply the migrations through 00029 (including worker cleanup, provider rate-limit reclassification, Charge Confirmation, Based-On Generations and clean copies) on the target environment. In Clerk Development open OAuth applications, then Scopes. Create and advertise brands:read (view Brands and Brand Kits), generations:read (view prompts and images) and generations:write (generate with your own OpenAI or Google account, charges may apply).
 2. In Settings enable S256 PKCE, opaque access tokens, audience inclusion and consent. Use Basar branding. Publish CIMD and explicitly register the client metadata URL. Only enable DCR for clients requiring it. Keep unknown clients restricted. Default to both read scopes, allow write only when needed. Clerk includes offline access. See the [live findings](clerk-grant-spike.md).
 3. Set MCP_ENABLED=true and MCP_RESOURCE_URL to the externally visible HTTPS URL ending in /mcp. HTTP is accepted only for loopback development. Supply CLERK_SECRET_KEY and CLERK_ISSUER from the same instance on the backend. Restart the server. The frontend proxy forwards MCP and resource metadata without a web session.
 4. In the web app, enable Agent Access for the test Brand. Add the resource URL to a client, authorize, and call list_brands. Check that other Brands stay hidden. The client must request the exact resource as audience.
@@ -41,7 +41,7 @@ https://basar.example/mcp
 
 ## Paid work and verification
 
-Enable MCP_GENERATION_ENABLED only after verifying the worker and applying migrations through 00028. Require both generations:read and generations:write and explicit approval in Connected agents. Enabling spending allows this client to charge the user's OpenAI or Google account for eligible Brands. Authorization defaults alone do not prevent spending.
+Enable MCP_GENERATION_ENABLED only after verifying the worker and applying migrations through 00029. Require both generations:read and generations:write and explicit approval in Connected agents. Enabling spending allows this client to charge the user's OpenAI or Google account for eligible Brands. Authorization defaults alone do not prevent spending.
 
 Call list_generation_options first. Use a new idempotency key per intentional Generation and reuse it for retries for 30 days after completion. The server waits up to MCP_GENERATION_WAIT_SECONDS (40 by default). Poll get_generation for pending or processing results. A timeout does not cancel work. Web requests return GENERATION_PENDING after 120 seconds if the queue is still processing. Retry with the original key. Deleting a queued Generation releases its running slot but preserves hourly and daily usage. A confirmed pre-dispatch cancellation refunds Agent Allowance. On PROVIDER_OUTCOME_UNKNOWN ask the user before trying a new key because billing may have occurred.
 

@@ -149,6 +149,30 @@ async def _call_provider(run_blocking, plan: GenerationPlan, api_key: str, full_
         ) from exc
 
 
+def clean_path_for(image_path: str) -> str:
+    """Where a watermarked Generation's private clean copy lives, next to its original.
+
+    It is never returned or signed for users (ADR 0006).
+    """
+    stem = image_path.rsplit(".", 1)[0]
+    return f"{stem}.clean.png"
+
+
+def _store_clean_copy(job: ClaimedGeneration, image_path: str, clean_bytes: bytes) -> str | None:
+    """Store the image from before the watermark; None if that fails.
+
+    A failure never fails the Generation or calls the provider again: the
+    Generation succeeds and can only be reused (ADR 0004, ADR 0006).
+    """
+    clean_path = clean_path_for(image_path)
+    try:
+        generations_bucket().upload(clean_path, clean_bytes, {"content-type": "image/png", "upsert": "true"})
+    except Exception as exc:
+        _event("clean_copy_failed", job.id, error=type(exc).__name__)
+        return None
+    return clean_path
+
+
 def _discard(paths: list[str]) -> None:
     if not paths:
         return
@@ -347,10 +371,13 @@ class Worker:
                 time.sleep(LOCAL_STEP_DELAYS[min(attempt, len(LOCAL_STEP_DELAYS)) - 1])
             try:
                 image_bytes = resize_to_preset(result.image_bytes, plan.width, plan.height)
+                # Without a watermark the stored original is the clean image.
+                clean_bytes = None
                 if plan.logo_mode in _LOGO_MODES_NEEDING_LOGO and plan.brand_has_logo:
                     logo = get_service_client().storage.from_(settings.STORAGE_BUCKET).download(
                         brand["logo_path"]
                     )
+                    clean_bytes = image_bytes
                     image_bytes = apply_watermark(image_bytes, logo)
 
                 # Never recreate files for a Brand that was deleted meanwhile.
@@ -366,12 +393,19 @@ class Worker:
                 preview_path = store_preview(job.id, image_path, image_bytes, record_path=False)
                 if preview_path and preview_path not in stored:
                     stored.append(preview_path)
+                clean_path = None
+                if clean_bytes is not None:
+                    clean_path = _store_clean_copy(job, image_path, clean_bytes)
+                    if clean_path and clean_path not in stored:
+                        stored.append(clean_path)
 
                 if generation_queue.complete(
                     job,
                     image_path=image_path,
                     preview_path=preview_path,
                     provider_request_id=result.request_id,
+                    clean_image_path=clean_path,
+                    clean_image_available=clean_bytes is None or clean_path is not None,
                 ) or _already_completed(job, image_path):
                     _event("complete", job.id, outcome="succeeded")
                     _touch_key(plan.active_key["id"])
@@ -445,7 +479,7 @@ class Worker:
         for row in client.table("generation_cleanup").select("*").limit(100).execute().data:
             path = f"brands/{row['brand_id']}/generations/{row['generation_id']}.png"
             try:
-                bucket.remove([path, preview_path_for(path)])
+                bucket.remove([path, preview_path_for(path), clean_path_for(path)])
                 client.table("generation_cleanup").delete().eq(
                     "generation_id", row["generation_id"]
                 ).execute()

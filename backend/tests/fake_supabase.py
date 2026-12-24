@@ -496,7 +496,8 @@ class FakeSupabase:
         return False
 
     def _rpc_complete_generation(
-        self, p_generation_id, p_lease_id, p_image_path, p_preview_path, p_provider_request_id
+        self, p_generation_id, p_lease_id, p_image_path, p_preview_path, p_provider_request_id,
+        p_clean_image_path=None, p_clean_image_available=False,
     ):
         return self._settle(
             p_generation_id,
@@ -506,6 +507,8 @@ class FakeSupabase:
                 "image_path": p_image_path,
                 "preview_path": p_preview_path,
                 "provider_request_id": p_provider_request_id,
+                "clean_image_path": p_clean_image_path,
+                "clean_image_available": bool(p_clean_image_available) or p_clean_image_path is not None,
             },
             "succeeded",
         )
