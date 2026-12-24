@@ -395,9 +395,11 @@ class Worker:
                     stored.append(preview_path)
                 clean_path = None
                 if clean_bytes is not None:
+                    # Tracked before the upload: storage may keep the copy even
+                    # when its reply is lost, and a stale result must remove it.
+                    if clean_path_for(image_path) not in stored:
+                        stored.append(clean_path_for(image_path))
                     clean_path = _store_clean_copy(job, image_path, clean_bytes)
-                    if clean_path and clean_path not in stored:
-                        stored.append(clean_path)
 
                 if generation_queue.complete(
                     job,

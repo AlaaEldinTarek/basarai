@@ -185,3 +185,23 @@ async def test_no_api_returns_or_signs_the_clean_copy(db, provider, worker, logo
         assert "clean" not in response.text
     assert db.signed_urls
     assert all(path != clean_path and not path.endswith(".clean.png") for _bucket, path, _ in db.signed_urls)
+
+
+@pytest.mark.asyncio
+async def test_a_clean_copy_whose_reply_was_lost_is_discarded_with_a_stale_result(
+    db, provider, worker, logo, monkeypatch,
+):
+    generation_id = _enqueue("watermark")
+
+    def stored_then_lost(bucket, path):
+        if path.endswith(".clean.png"):
+            db.bucket(bucket)[path] = b"stored before the reply was lost"
+            raise FakeStorageError("timed out")
+
+    db.before_upload.append(stored_then_lost)
+    monkeypatch.setattr("app.services.generation_queue.complete", lambda *a, **k: False)
+
+    await worker.run_once()
+
+    assert _row(db, generation_id)["status"] == "processing"
+    assert _clean_objects(db) == set()
