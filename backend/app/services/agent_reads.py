@@ -67,9 +67,14 @@ def options(user, brand_id, connection):
     }
 
 
+# MCP listings carry no prompt text at all, not even the web app's excerpt;
+# get_generation returns the full prompt for one Generation.
+_AGENT_HISTORY_EXCLUDE = {"items": {"__all__": {"preview_url", "prompt_excerpt"}}}
+
+
 def history(user, brand_id, include_preview, **filters):
     page = generations.list_history(user, brand_id, for_agent=True, **filters)
-    return page.model_dump(mode="json", exclude={"items": {"__all__": {"preview_url"}}})
+    return page.model_dump(mode="json", exclude=_AGENT_HISTORY_EXCLUDE)
 
 
 def detail(user, brand_id, generation_id, include_preview):

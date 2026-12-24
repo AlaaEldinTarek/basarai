@@ -263,15 +263,23 @@ def test_mcp_reuse_of_an_uncertain_outcome_needs_confirmation_even_with_changed_
     assert request["agent_connection_id"] == "test"
 
 
-def test_mcp_get_generation_returns_the_full_prompt_and_listings_do_not(agent):
-    client, _ = agent
+@pytest.mark.parametrize("prompt", ["Short latte", LONG_PROMPT], ids=["short", "long"])
+def test_mcp_get_generation_returns_the_full_prompt_and_listings_carry_no_prompt_text(agent, prompt):
+    client, fake = agent
+    fake.tables["generations"][0]["prompt"] = prompt
 
     detail = call(client, "get_generation", "generations:read", brand_id=B, generation_id=GEN_ID,
                   include_preview=False).json()["result"]
     listing = call(client, "list_generations", "generations:read", brand_id=B).json()["result"]
 
-    assert detail["structuredContent"]["prompt"] == LONG_PROMPT
+    assert detail["structuredContent"]["prompt"] == prompt
     item = next(i for i in listing["structuredContent"]["items"] if i["id"] == GEN_ID)
-    assert "prompt" not in item
-    assert len(item["prompt_excerpt"]) <= 120
-    assert LONG_PROMPT not in json.dumps(listing)
+    assert "prompt" not in item and "prompt_excerpt" not in item
+    # Neither the prompt nor any excerpt of it appears anywhere in the result.
+    assert prompt[:40] not in json.dumps(listing)
+
+
+def test_rest_history_keeps_the_prompt_excerpt(api):
+    [item] = [i for i in api.get(f"/brands/{BRAND_ID}/generations").json()["items"] if i["id"] == GEN_ID]
+
+    assert item["prompt_excerpt"] == "A cosy coffee shop at dawn"
