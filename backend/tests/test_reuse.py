@@ -405,3 +405,95 @@ def test_mcp_a_new_image_still_needs_its_inputs(agent):
 
     assert result["structuredContent"]["code"] == "VALIDATION_ERROR"
     assert not fake.tables.get("generation_requests")
+
+
+# --- unresolved sources and effective fingerprints (Codex re-review of 9c72b7f)
+
+
+def _source_inputs(row):
+    return {field: row[field] for field in ("prompt", "provider", "platform_preset", "logo_mode")}
+
+
+@pytest.mark.parametrize("finished_as", ["succeeded", "uncertain"])
+def test_mcp_a_source_finishing_during_the_request_creates_nothing(agent, monkeypatch, finished_as):
+    client, fake = agent
+    source = fake.tables["generations"][0]
+    reserved = []
+    real_reserve = fake._rpc_reserve_agent_generation
+    monkeypatch.setattr(fake, "_rpc_reserve_agent_generation", lambda **p: reserved.append(p) or real_reserve(**p))
+
+    def read_then_finish(brand_id, generation_id):
+        seen = {**source, "status": "processing", "image_path": None}
+        # The worker finishes the source after the request has read it.
+        if finished_as == "uncertain":
+            source.update(status="failed", error_code="PROVIDER_OUTCOME_UNKNOWN", error_message="Uncertain")
+        return seen
+
+    monkeypatch.setattr("app.services.agent_generations.generations.find_generation", read_then_finish)
+
+    result = _reuse_only(client, "racing")
+
+    assert result["structuredContent"]["code"] == "NOT_FOUND"
+    assert reserved == []
+    assert not fake.tables.get("charge_confirmations")
+    assert not fake.tables.get("generation_requests")
+
+
+def test_mcp_omitted_and_explicit_inherited_inputs_replay_the_same_reservation(agent):
+    client, fake = agent
+    inherited = _source_inputs(fake.tables["generations"][0])
+
+    _reuse_only(client, "same", platform_preset="instagram_post")
+    explicit = _reuse_only(client, "same", **inherited)
+    changed = _reuse_only(client, "same", **{**inherited, "platform_preset": "instagram_story"})
+
+    assert len(fake.tables["generation_requests"]) == 1
+    assert explicit["structuredContent"].get("code") != "IDEMPOTENCY_CONFLICT"
+    assert explicit["structuredContent"]["idempotency_replay"]
+    assert changed["structuredContent"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+
+def test_mcp_omitted_and_explicit_inherited_inputs_share_one_confirmation(agent):
+    client, fake = agent
+    inherited = _source_inputs(next(g for g in fake.tables["generations"] if g["id"] == UNCERTAIN_ID))
+
+    gated = _reuse_only(client, "confirm", based_on=UNCERTAIN_ID)["structuredContent"]
+    fake._rpc_decide_charge_confirmation("mine", gated["confirmation_id"], True)
+    changed = _reuse_only(client, "confirm", based_on=UNCERTAIN_ID, **{**inherited, "prompt": "Different"})
+    _reuse_only(client, "confirm", based_on=UNCERTAIN_ID, **inherited)
+
+    assert changed["structuredContent"]["code"] == "IDEMPOTENCY_CONFLICT"
+    assert len(fake.tables["charge_confirmations"]) == 1
+    assert fake.tables["charge_confirmations"][0]["state"] == "consumed"
+    [request] = fake.tables["generation_requests"]
+    assert _generation_row(fake, request)["prompt"] == inherited["prompt"]
+
+
+def test_mcp_exact_and_fully_explicit_retries_replay_after_the_source_is_deleted(agent):
+    client, fake = agent
+    inherited = _source_inputs(fake.tables["generations"][0])
+    _reuse_only(client, "kept")
+
+    fake.table("generations").delete().eq("id", GEN_ID).execute()
+    exact = _reuse_only(client, "kept")
+    explicit = _reuse_only(client, "kept", **inherited)
+    changed = _reuse_only(client, "kept", prompt="Something else")
+
+    assert exact["structuredContent"].get("code") not in ("NOT_FOUND", "IDEMPOTENCY_CONFLICT")
+    assert explicit["structuredContent"].get("code") not in ("NOT_FOUND", "IDEMPOTENCY_CONFLICT")
+    assert changed["structuredContent"]["code"] == "IDEMPOTENCY_CONFLICT"
+    assert len(fake.tables["generation_requests"]) == 1
+
+
+def test_mcp_a_recorded_expiry_answers_an_exact_retry_after_the_source_is_deleted(agent):
+    client, fake = agent
+    gated = _reuse_only(client, "expired", based_on=UNCERTAIN_ID)["structuredContent"]
+    fake.tables["charge_confirmations"][0]["expires_at"] = "2026-01-01T00:00:00+00:00"
+    fake.tables["charge_confirmations"][0]["created_at"] = "2025-12-31T00:00:00+00:00"
+    fake.table("generations").delete().eq("id", UNCERTAIN_ID).execute()
+
+    result = _reuse_only(client, "expired", based_on=UNCERTAIN_ID)
+
+    assert gated["code"] == "CONFIRMATION_REQUIRED"
+    # Expired more than 30 days ago: the record is past retention and no longer answers.
+    assert result["structuredContent"]["code"] == "NOT_FOUND"

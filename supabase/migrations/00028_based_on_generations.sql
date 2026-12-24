@@ -13,6 +13,14 @@ alter table public.generations
 create index idx_generations_based_on on public.generations (based_on_generation_id)
   where based_on_generation_id is not null;
 
+-- The idempotency fingerprint covers a Reuse's effective inputs, after any
+-- omitted ones are copied from its Based-On Generation. An MCP Reuse also
+-- records a hash of the arguments as sent, so an exact retry still finds its
+-- recorded outcome once the Based-On Generation is deleted and the effective
+-- inputs can no longer be worked out. Like the fingerprint it holds no prompt.
+alter table public.generation_requests add column argument_fingerprint text;
+alter table public.charge_confirmations add column argument_fingerprint text;
+
 -- reserve_generation_request (00027) gains the Based-On Generation. It must be
 -- a final Generation of the same Brand ('BASED_ON_NOT_FOUND' otherwise) before
 -- a confirmation is created, shown as pending or used, or anything is
@@ -41,7 +49,8 @@ create function public.reserve_generation_request(
   p_hour int default null,
   p_day int default null,
   p_based_on_generation_id uuid default null,
-  p_based_on_kind text default null
+  p_based_on_kind text default null,
+  p_argument_fingerprint text default null
 )
 returns table (outcome text, request_id uuid, generation_id uuid, state text, confirmation_id uuid,
   retry_after_seconds int)
@@ -54,6 +63,11 @@ declare
   v_retry_after int;
   v_based_on generations%rowtype;
 begin
+  -- Every input is resolved before a reservation is attempted.
+  if p_prompt is null or p_provider is null or p_model is null or p_platform_preset is null
+     or p_width is null or p_height is null or p_logo_mode is null then
+    raise exception 'unresolved generation inputs';
+  end if;
   -- One decision per (user, key) at a time: confirmation and reservation
   -- cannot interleave between concurrent calls.
   perform pg_advisory_xact_lock(hashtextextended('generation-request:' || p_user_id::text || ':' || p_idempotency_key, 0));
@@ -138,10 +152,10 @@ begin
     end if;
     if v_uncertain is not null then
       insert into charge_confirmations (
-        user_id, agent_connection_id, idempotency_key, request_fingerprint,
+        user_id, agent_connection_id, idempotency_key, request_fingerprint, argument_fingerprint,
         brand_id, uncertain_generation_id, pending_request
       ) values (
-        p_user_id, p_agent_connection_id, p_idempotency_key, p_fingerprint,
+        p_user_id, p_agent_connection_id, p_idempotency_key, p_fingerprint, p_argument_fingerprint,
         p_brand_id, v_uncertain,
         jsonb_build_object(
           'prompt', p_prompt, 'provider', p_provider, 'platform_preset', p_platform_preset,
@@ -166,8 +180,8 @@ begin
     where id = v_confirmation.id;
   end if;
 
-  insert into generation_requests (user_id, idempotency_key, fingerprint, brand_id, generation_id)
-  values (p_user_id, p_idempotency_key, p_fingerprint, p_brand_id, v_generation_id)
+  insert into generation_requests (user_id, idempotency_key, fingerprint, argument_fingerprint, brand_id, generation_id)
+  values (p_user_id, p_idempotency_key, p_fingerprint, p_argument_fingerprint, p_brand_id, v_generation_id)
   returning * into v_request;
 
   insert into generations (
@@ -214,7 +228,7 @@ begin
     p_input->>'prompt', p_input->>'provider', p_input->>'model', p_input->>'platform_preset',
     (p_input->>'width')::int, (p_input->>'height')::int, p_input->>'logo_mode', 'mcp',
     c.client_name, c.client_version, p_connection, p_running, p_hour, p_day,
-    (p_input->>'based_on_generation_id')::uuid, p_input->>'based_on_kind');
+    (p_input->>'based_on_generation_id')::uuid, p_input->>'based_on_kind', p_input->>'argument_fingerprint');
  if result.outcome = 'reserved' then
    update generation_requests set agent_connection_id = p_connection where id = result.request_id;
  end if;
@@ -222,9 +236,40 @@ begin
 end;
 $$;
 
+-- Read-only: what a recorded Charge Confirmation for this key answers, for a
+-- Reuse whose Based-On Generation is gone. Matches the effective or argument
+-- fingerprint and the Agent Connection. Returns no row when nothing recorded
+-- answers (no confirmation, or one still pending or approved), in which case
+-- the caller reports the Based-On Generation as not found. Writes nothing.
+create function public.recorded_charge_confirmation_outcome(
+  p_user uuid, p_key text, p_fingerprint text, p_agent_connection_id uuid
+) returns table (outcome text, confirmation_id uuid)
+language plpgsql stable security definer set search_path = public as $$
+declare c charge_confirmations%rowtype;
+begin
+  select * into c from charge_confirmations
+  where user_id = p_user and idempotency_key = p_key;
+  if not found or charge_confirmation_ended_at(c) < now() - interval '30 days' then
+    return;
+  end if;
+  if p_fingerprint is distinct from c.request_fingerprint and p_fingerprint is distinct from c.argument_fingerprint
+     or c.agent_connection_id is distinct from p_agent_connection_id then
+    return query select 'conflict'::text, c.id;
+  elsif c.state = 'declined' then
+    return query select 'confirmation_declined'::text, c.id;
+  elsif c.state in ('expired', 'cancelled') or c.expires_at <= now() and c.state in ('pending', 'approved') then
+    return query select 'confirmation_expired'::text, c.id;
+  end if;
+end;
+$$;
+
+revoke all on function public.recorded_charge_confirmation_outcome(uuid, text, text, uuid)
+  from public, anon, authenticated;
+grant execute on function public.recorded_charge_confirmation_outcome(uuid, text, text, uuid) to service_role;
+
 revoke all on function
-  public.reserve_generation_request(uuid, text, text, uuid, text, text, text, text, int, int, text, text, text, text, uuid, int, int, int, uuid, text)
+  public.reserve_generation_request(uuid, text, text, uuid, text, text, text, text, int, int, text, text, text, text, uuid, int, int, int, uuid, text, text)
   from public, anon, authenticated;
 grant execute on function
-  public.reserve_generation_request(uuid, text, text, uuid, text, text, text, text, int, int, text, text, text, text, uuid, int, int, int, uuid, text)
+  public.reserve_generation_request(uuid, text, text, uuid, text, text, text, text, int, int, text, text, text, text, uuid, int, int, int, uuid, text, text)
   to service_role;

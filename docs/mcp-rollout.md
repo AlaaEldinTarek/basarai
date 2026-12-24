@@ -30,7 +30,8 @@ supabase db push --remote=$projectRef
 select max(version) from supabase_migrations.schema_migrations;
 select id, public from storage.buckets where id in ('brand-assets', 'brand-generations');
 select to_regprocedure('public.mark_generation_dispatched(uuid,uuid,uuid,uuid)');
-select to_regprocedure('public.reserve_generation_request(uuid,text,text,uuid,text,text,text,text,int,int,text,text,text,text,uuid,int,int,int,uuid,text)');
+select to_regprocedure('public.reserve_generation_request(uuid,text,text,uuid,text,text,text,text,int,int,text,text,text,text,uuid,int,int,int,uuid,text,text)');
+select to_regprocedure('public.recorded_charge_confirmation_outcome(uuid,text,text,uuid)');
 ```
 
 5. If both original counts are zero, skip the image script. Otherwise verify that every public original has a matching Generation, and investigate any discrepancy. From `backend/` with the release dependencies and the same project's environment, run `python -m app.scripts.migrate_generations_to_private --copy-only`. Use `STORAGE_BUCKET=brand-assets` and `GENERATIONS_BUCKET=brand-generations`. Require zero missing and failed files.
@@ -83,6 +84,6 @@ The first count should be at least the second.
 
 ## Based-On Generations (00028)
 
-00028 adds `based_on_generation_id` and `based_on_kind` to Generations and replaces the 18-argument `reserve_generation_request` with a 20-argument one. Roll out as for 00027: drain the old servers, apply 00028 and check that the `to_regprocedure` query in step 4 is not null, then start the matching backend and frontend together. A backend without this change cannot reserve against the migrated database.
+00028 adds `based_on_generation_id` and `based_on_kind` to Generations and replaces the 18-argument `reserve_generation_request` with a 21-argument one. The new arguments are the Based-On Generation, its kind and an argument fingerprint. 00028 also adds `argument_fingerprint` to `generation_requests` and `charge_confirmations`, and the read-only `recorded_charge_confirmation_outcome` function. The reservation refuses a call with an unresolved prompt, provider, model, Platform Preset, size or Logo Mode. Roll out as for 00027: drain the old servers, apply 00028 and check that both `to_regprocedure` queries for 00028 in step 4 are not null, then start the matching backend and frontend together. A backend without this change cannot reserve against the migrated database.
 
 Existing Generations get null in both columns. Deleting a Generation sets its descendants' `based_on_generation_id` to null and keeps `based_on_kind`.

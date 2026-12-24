@@ -674,6 +674,7 @@ class FakeSupabase:
             "agent_connection_id": p.get("p_agent_connection_id"),
             "idempotency_key": p["p_idempotency_key"],
             "request_fingerprint": p["p_fingerprint"],
+            "argument_fingerprint": p.get("p_argument_fingerprint"),
             "brand_id": p["p_brand_id"],
             "uncertain_generation_id": match["generation_id"],
             "state": "pending",
@@ -691,6 +692,26 @@ class FakeSupabase:
         }
         confirmations.append(confirmation)
         return stop("confirmation_required", confirmation)
+
+    def _rpc_recorded_charge_confirmation_outcome(self, p_user, p_key, p_fingerprint, p_agent_connection_id):
+        """recorded_charge_confirmation_outcome in 00028: read-only."""
+        c = next(
+            (c for c in self.tables.get("charge_confirmations", [])
+             if c["user_id"] == p_user and c["idempotency_key"] == p_key),
+            None,
+        )
+        if c is None or self._confirmation_ended_at(c) < _now() - timedelta(days=30):
+            return []
+        if (p_fingerprint not in (c["request_fingerprint"], c.get("argument_fingerprint"))
+                or c["agent_connection_id"] != p_agent_connection_id):
+            return [{"outcome": "conflict", "confirmation_id": c["id"]}]
+        if c["state"] == "declined":
+            return [{"outcome": "confirmation_declined", "confirmation_id": c["id"]}]
+        if c["state"] in ("expired", "cancelled") or (
+            c["state"] in ("pending", "approved") and _ts(c["expires_at"]) <= _now()
+        ):
+            return [{"outcome": "confirmation_expired", "confirmation_id": c["id"]}]
+        return []
 
     def _rpc_decide_charge_confirmation(self, p_user, p_confirmation, p_approve):
         confirmation = next(
@@ -766,6 +787,7 @@ class FakeSupabase:
             "user_id": p["p_user_id"],
             "idempotency_key": p["p_idempotency_key"],
             "fingerprint": p["p_fingerprint"],
+            "argument_fingerprint": p.get("p_argument_fingerprint"),
             "brand_id": p["p_brand_id"],
             "generation_id": generation_id,
             "state": "pending",

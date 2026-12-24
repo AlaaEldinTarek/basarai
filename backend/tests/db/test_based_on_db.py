@@ -240,3 +240,52 @@ def test_a_live_confirmation_needs_its_source_to_still_exist(db, account, approv
 
     assert again["outcome"] == "BASED_ON_NOT_FOUND"
     assert count(db, "generation_requests", user_id=account[0], idempotency_key="live") == 0
+
+
+# --- unresolved inputs and the read-only lookup (Codex re-review of 9c72b7f) --
+
+
+def test_a_reservation_with_unresolved_inputs_is_refused(db, account):
+    user, _connection, brand = account
+    with pytest.raises(Exception, match="unresolved generation inputs"):
+        db.execute(
+            "select * from reserve_generation_request(%s,'k',%s,%s,null,'openai',null,'instagram_post',"
+            "null,null,'none','mcp')",
+            (user, "a" * 64, brand),
+        )
+    assert count(db, "generation_requests", user_id=user) == 0
+
+
+def recorded(db, account, key, fingerprint, connection=None):
+    return db.execute(
+        "select outcome from recorded_charge_confirmation_outcome(%s,%s,%s,%s)",
+        (account[0], key, fingerprint, connection),
+    ).fetchone()
+
+
+def test_the_recorded_outcome_lookup_only_reads(db, account):
+    uncertain = reserve(db, account, "lookup-uncertain")["generation_id"]
+    make_uncertain(db, uncertain)
+    effective = fingerprint("lookup-declined", "Something new", "instagram_post", uncertain)
+    db.execute(
+        "select * from reserve_generation_request(%s,'lookup-declined',%s,%s,'Something new','openai',"
+        "'gpt-image-2.6-flare','instagram_post',1080,1080,'none','mcp',null,null,null,null,null,null,%s,'reuse',%s)",
+        (account[0], effective, account[2], uncertain, "b" * 64),
+    )
+    pending = reserve(db, account, "lookup-pending", based_on=uncertain, prompt="Other")["confirmation_id"]
+    confirmation = db.execute(
+        "select id from charge_confirmations where user_id=%s and idempotency_key='lookup-declined'", (account[0],)
+    ).fetchone()[0]
+    decide(db, account, confirmation, approve=False)
+    before = db.execute("select count(*), max(decided_at) from charge_confirmations").fetchone()
+
+    assert recorded(db, account, "lookup-declined", effective) == ("confirmation_declined",)
+    assert recorded(db, account, "lookup-declined", "b" * 64) == ("confirmation_declined",)  # the arguments as sent
+    assert recorded(db, account, "lookup-declined", "c" * 64) == ("conflict",)
+    assert recorded(db, account, "lookup-pending", fingerprint("lookup-pending", "Other", "instagram_post", uncertain)) is None
+    assert recorded(db, account, "lookup-nothing", "d" * 64) is None
+    db.execute("update charge_confirmations set expires_at=now()-interval '1 second' where id=%s", (pending,))
+    assert recorded(db, account, "lookup-pending", fingerprint("lookup-pending", "Other", "instagram_post", uncertain)) == (
+        "confirmation_expired",)
+    assert db.execute("select state from charge_confirmations where id=%s", (pending,)).fetchone() == ("pending",)
+    assert db.execute("select count(*), max(decided_at) from charge_confirmations").fetchone() == before
