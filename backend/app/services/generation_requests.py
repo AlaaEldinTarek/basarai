@@ -160,8 +160,12 @@ def confirmation_url(confirmation_id: str) -> str:
     return f"{settings.WEB_APP_URL.rstrip('/')}/account/confirmations/{confirmation_id}"
 
 
-def raise_if_confirmation_needed(reservation: Reservation) -> None:
-    """Raise when the Charge Confirmation gate stopped this request (ADR 0005)."""
+def raise_if_confirmation_needed(reservation: Reservation, key: str) -> None:
+    """Raise when the Charge Confirmation gate stopped this request (ADR 0005).
+
+    The key is returned with CONFIRMATION_REQUIRED because a REST caller that
+    sent no Idempotency-Key needs the one Basar made up to resend after approval.
+    """
     if reservation.outcome == CONFIRMATION_REQUIRED:
         raise ConflictError(
             "CONFIRMATION_REQUIRED",
@@ -171,6 +175,7 @@ def raise_if_confirmation_needed(reservation: Reservation) -> None:
             details={
                 "confirmation_id": reservation.confirmation_id,
                 "confirmation_url": confirmation_url(reservation.confirmation_id),
+                "idempotency_key": key,
             },
         )
     if reservation.outcome == CONFIRMATION_DECLINED:

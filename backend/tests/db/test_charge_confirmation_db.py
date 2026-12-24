@@ -36,18 +36,18 @@ def reserve(db, account, key, *, prompt=PROMPT, fingerprint="a" * 64, connection
         "1080,1080,'none','web',null,null,%s)",
         (user, key, fingerprint, brand, prompt, preset, connection),
     ).fetchone()
-    return dict(zip(("outcome", "request_id", "generation_id", "state", "confirmation_id"), row, strict=True))
+    return dict(zip(("outcome", "request_id", "generation_id", "state", "confirmation_id", "retry_after_seconds"), row, strict=True))
 
 
-def reserve_agent(db, account, key, *, prompt=PROMPT, fingerprint="a" * 64):
-    user, connection, brand = account
+def reserve_agent(db, account, key, *, prompt=PROMPT, fingerprint="a" * 64, hour=20, connection=None):
+    user, own_connection, brand = account
     params = Jsonb({
         "prompt": prompt, "provider": "openai", "model": "gpt-image-2.6-flare",
         "platform_preset": "instagram_post", "width": 1080, "height": 1080, "logo_mode": "none",
     })
     return db.execute(
-        "select reserve_agent_generation(%s,%s,%s,%s,%s,%s,2,20,100)",
-        (user, connection, key, fingerprint, brand, params),
+        "select reserve_agent_generation(%s,%s,%s,%s,%s,%s,10,%s,100)",
+        (user, connection or own_connection, key, fingerprint, brand, params, hour),
     ).fetchone()[0]
 
 
@@ -224,3 +224,113 @@ def test_the_sweep_expires_undecided_confirmations_and_purges_old_records(db, ac
     db.execute("select purge_charge_confirmations()")
     assert count(db, "charge_confirmations", id=confirmation) == 0
     assert count(db, "duplicate_charge_fingerprints", generation_id=generation_id) == 0
+
+
+def confirmation(db, confirmation_id):
+    row = db.execute(
+        "select state, pending_request, decided_at, expires_at, consumed_at from charge_confirmations where id=%s",
+        (confirmation_id,),
+    ).fetchone()
+    return dict(zip(("state", "pending_request", "decided_at", "expires_at", "consumed_at"), row, strict=True))
+
+
+def test_deleting_the_brand_cancels_confirmations_and_drops_their_prompts(db, account):
+    generation_id = uncertain_outcome(db, account)
+    pending = reserve(db, account, "pending", fingerprint="b" * 64)["confirmation_id"]
+    approved = reserve(db, account, "approved", fingerprint="b" * 64)["confirmation_id"]
+    declined = reserve(db, account, "declined", fingerprint="b" * 64)["confirmation_id"]
+    decide(db, account, approved)
+    decide(db, account, declined, approve=False)
+
+    db.execute("delete from brands where id=%s", (account[2],))
+
+    for confirmation_id in (pending, approved):
+        row = confirmation(db, confirmation_id)
+        assert (row["state"], row["pending_request"]) == ("cancelled", None)
+        assert decide(db, account, confirmation_id) == "not_found"
+    assert confirmation(db, declined)["state"] == "declined"
+    assert count(db, "duplicate_charge_fingerprints", generation_id=generation_id) == 1
+    # The tombstone keeps the key spent.
+    assert reserve(db, account, "pending", fingerprint="b" * 64)["outcome"] == "confirmation_expired"
+
+
+def test_confirmation_outcomes_are_reported_when_agent_allowance_is_full(db, account):
+    uncertain_outcome(db, account)
+    assert reserve_agent(db, account, "uses-the-hour", prompt="Something else", hour=1)["outcome"] == "reserved"
+    declined = reserve_agent(db, account, "declined", fingerprint="b" * 64)["confirmation_id"]
+    expired = reserve_agent(db, account, "expired", fingerprint="b" * 64)["confirmation_id"]
+    approved = reserve_agent(db, account, "approved", fingerprint="b" * 64)["confirmation_id"]
+    decide(db, account, declined, approve=False)
+    decide(db, account, approved)
+    db.execute("update charge_confirmations set expires_at=now()-interval '1 second' where id=%s", (expired,))
+
+    def at_cap(key):
+        return reserve_agent(db, account, key, fingerprint="b" * 64, hour=1)
+
+    assert at_cap("new")["outcome"] == "confirmation_required"
+    assert at_cap("declined")["outcome"] == "confirmation_declined"
+    assert at_cap("expired")["outcome"] == "confirmation_expired"
+    assert reserve_agent(db, account, "uses-the-hour", prompt="Something else", hour=1)["outcome"] == "replay"
+    limited = at_cap("approved")
+    assert limited["outcome"] == "RATE_LIMITED" and limited["retry_after_seconds"] > 0
+    assert confirmation(db, approved)["state"] == "approved"  # still usable
+    assert count(db, "generation_requests", idempotency_key="approved") == 0
+
+    assert reserve_agent(db, account, "approved", fingerprint="b" * 64, hour=20)["outcome"] == "reserved"
+    assert confirmation(db, approved)["state"] == "consumed"
+
+
+def test_a_second_agent_connection_cannot_use_another_connections_approval(db, account):
+    uncertain_outcome(db, account)
+    subject = db.execute("select clerk_user_id from profiles where user_id=%s", (account[0],)).fetchone()[0]
+    other = db.execute(
+        "select id from touch_agent_connection('issuer',%s,'other','other',array['generations:read','generations:write'])",
+        (subject,),
+    ).fetchone()[0]
+    db.execute("update agent_connections set spending_approved=true where id=%s", (other,))
+    approved = reserve_agent(db, account, "bound", fingerprint="b" * 64)["confirmation_id"]
+    decide(db, account, approved)
+
+    assert reserve_agent(db, account, "bound", fingerprint="b" * 64, connection=other)["outcome"] == "conflict"
+    assert confirmation(db, approved)["state"] == "approved"
+
+
+def test_expiry_counts_from_when_it_expired_not_when_it_was_swept(db, account):
+    uncertain_outcome(db, account)
+    pending = reserve(db, account, "pending", fingerprint="b" * 64)["confirmation_id"]
+    approved = reserve(db, account, "approved", fingerprint="b" * 64)["confirmation_id"]
+    declined = reserve(db, account, "declined", fingerprint="b" * 64)["confirmation_id"]
+    decide(db, account, approved)
+    decide(db, account, declined, approve=False)
+    declined_at = confirmation(db, declined)["decided_at"]
+    # The worker was down: both expired ten days ago and nothing marked them.
+    db.execute(
+        "update charge_confirmations set expires_at=now()-interval '10 days' where id in (%s,%s)",
+        (pending, approved),
+    )
+
+    assert decide(db, account, approved) == "expired"  # a repeated approval can't succeed after expiry
+    db.execute("select purge_charge_confirmations()")
+
+    for confirmation_id in (pending, approved):
+        row = confirmation(db, confirmation_id)
+        assert row["state"] == "expired"
+        assert row["decided_at"] == row["expires_at"]
+    assert confirmation(db, declined)["decided_at"] == declined_at
+
+
+def test_an_unswept_confirmation_stops_holding_its_key_after_30_days(db, account):
+    uncertain_outcome(db, account)
+    old = reserve(db, account, "retry", fingerprint="b" * 64)["confirmation_id"]
+    # The worker never swept it, and it expired 31 days ago.
+    db.execute(
+        "update charge_confirmations set created_at=now()-interval '32 days',"
+        " expires_at=now()-interval '31 days' where id=%s",
+        (old,),
+    )
+
+    again = reserve(db, account, "retry", fingerprint="b" * 64)
+
+    assert again["outcome"] == "confirmation_required"  # a fresh request, not a spent key
+    assert again["confirmation_id"] != old
+    assert count(db, "charge_confirmations", id=old) == 0

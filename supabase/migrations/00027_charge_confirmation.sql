@@ -69,10 +69,11 @@ language sql security definer set search_path = public as $$
 $$;
 select public.backfill_duplicate_charge_fingerprints();
 
--- A pending, approved, declined, expired or consumed confirmation for one
--- (user, idempotency key). Bound to the Agent Connection (null for the web
--- app) and the request's idempotency fingerprint. The prompt is kept only
--- while the user still has to decide.
+-- A pending, approved, declined, expired, consumed or cancelled confirmation
+-- for one (user, idempotency key). Bound to the Agent Connection (null for the
+-- web app) and the request's idempotency fingerprint. The prompt is kept only
+-- while the user still has to decide. Cancelled means the Brand was deleted
+-- before the confirmation was used; the row stays as the key's tombstone.
 create table public.charge_confirmations (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references public.profiles(user_id) on delete cascade,
@@ -89,7 +90,7 @@ create table public.charge_confirmations (
   consumed_at timestamptz,
   constraint uq_charge_confirmations_user_key unique (user_id, idempotency_key),
   constraint chk_charge_confirmations_state
-    check (state in ('pending', 'approved', 'declined', 'expired', 'consumed')),
+    check (state in ('pending', 'approved', 'declined', 'expired', 'consumed', 'cancelled')),
   constraint chk_charge_confirmations_pending_request
     check (pending_request is null or state = 'pending'),
   constraint chk_charge_confirmations_decided
@@ -104,19 +105,56 @@ alter table public.charge_confirmations force row level security;
 revoke all on public.charge_confirmations from public, anon, authenticated;
 grant all on public.charge_confirmations to service_role;
 
+-- When a confirmation stopped mattering, which starts its 30-day retention.
+-- An undecided or unused approval ends when it expires, even if nothing has
+-- marked it expired yet, so a late sweep never extends a key's retention.
+create function public.charge_confirmation_ended_at(c public.charge_confirmations)
+returns timestamptz language sql immutable set search_path = '' as $$
+  select case
+    when c.state in ('pending', 'approved') then c.expires_at
+    when c.state = 'consumed' then c.consumed_at
+    else c.decided_at
+  end;
+$$;
+
+-- Mark past-due pending and approved confirmations expired, as of when they
+-- expired, and drop their prompt. Every read or write of a confirmation's
+-- state runs this first, scoped to the rows it touches (null = all).
+create function public.expire_charge_confirmations(p_user uuid default null, p_key text default null, p_id uuid default null)
+returns void language sql security definer set search_path = public as $$
+  update charge_confirmations
+  set state = 'expired', decided_at = expires_at, pending_request = null
+  where state in ('pending', 'approved') and expires_at <= now()
+    and (p_user is null or user_id = p_user)
+    and (p_key is null or idempotency_key = p_key)
+    and (p_id is null or id = p_id);
+$$;
+
+-- Deleting a Brand cancels its undecided and unused confirmations and drops
+-- their prompt. The tombstone keeps the key spent; the prompt-free
+-- duplicate-charge fingerprint is untouched.
+create function public.cancel_brand_charge_confirmations() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  update charge_confirmations
+  set state = 'cancelled', decided_at = now(), pending_request = null
+  where brand_id = old.id and state in ('pending', 'approved');
+  return null;
+end;
+$$;
+create trigger cancel_brand_charge_confirmations
+  after delete on public.brands
+  for each row execute function public.cancel_brand_charge_confirmations();
+
 -- The web user's decision. Only a pending, unexpired confirmation can change.
 create function public.decide_charge_confirmation(p_user uuid, p_confirmation uuid, p_approve boolean)
 returns text language plpgsql security definer set search_path = public as $$
 declare c charge_confirmations%rowtype;
 begin
-  select * into c from charge_confirmations
-  where id = p_confirmation and user_id = p_user for update;
-  if not found then return 'not_found'; end if;
-  if c.state = 'pending' and c.expires_at <= now() then
-    update charge_confirmations set state = 'expired', decided_at = now(), pending_request = null
-    where id = c.id;
-    return 'expired';
-  end if;
+  perform 1 from charge_confirmations where id = p_confirmation and user_id = p_user for update;
+  perform expire_charge_confirmations(p_user => p_user, p_id => p_confirmation);
+  select * into c from charge_confirmations where id = p_confirmation and user_id = p_user;
+  if not found or c.state = 'cancelled' then return 'not_found'; end if;
   if c.state <> 'pending' then return c.state; end if;
   update charge_confirmations
   set state = case when p_approve then 'approved' else 'declined' end,
@@ -131,6 +169,10 @@ $$;
 --   'confirmation_required' - the user must approve confirmation_id first
 --   'confirmation_declined' / 'confirmation_expired' - this key is spent
 -- An approved confirmation is consumed in the same transaction that reserves.
+-- The agent path passes its Agent Allowance limits (the web app is exempt).
+-- They are checked only once the request would really reserve, so replays and
+-- confirmation outcomes are reported even at the cap, and an approval that
+-- hits the cap stays approved for a later attempt ('RATE_LIMITED').
 drop function public.reserve_generation_request(UUID, TEXT, TEXT, UUID, TEXT, TEXT, TEXT, TEXT, INT, INT, TEXT, TEXT, TEXT, TEXT);
 create function public.reserve_generation_request(
   p_user_id uuid,
@@ -147,15 +189,20 @@ create function public.reserve_generation_request(
   p_source text,
   p_client_name text default null,
   p_client_version text default null,
-  p_agent_connection_id uuid default null
+  p_agent_connection_id uuid default null,
+  p_running int default null,
+  p_hour int default null,
+  p_day int default null
 )
-returns table (outcome text, request_id uuid, generation_id uuid, state text, confirmation_id uuid)
+returns table (outcome text, request_id uuid, generation_id uuid, state text, confirmation_id uuid,
+  retry_after_seconds int)
 language plpgsql security definer set search_path = public as $$
 declare
   v_generation_id uuid := gen_random_uuid();
   v_request generation_requests%rowtype;
   v_confirmation charge_confirmations%rowtype;
   v_uncertain uuid;
+  v_retry_after int;
 begin
   -- One decision per (user, key) at a time: confirmation and reservation
   -- cannot interleave between concurrent calls.
@@ -171,37 +218,32 @@ begin
   if found then
     return query select
       case when v_request.fingerprint = p_fingerprint then 'replay' else 'conflict' end,
-      v_request.id, v_request.generation_id, v_request.state, null::uuid;
+      v_request.id, v_request.generation_id, v_request.state, null::uuid, null::int;
     return;
   end if;
 
+  delete from charge_confirmations c
+  where c.user_id = p_user_id and c.idempotency_key = p_idempotency_key
+    and charge_confirmation_ended_at(c) < now() - interval '30 days';
+  perform expire_charge_confirmations(p_user => p_user_id, p_key => p_idempotency_key);
   select * into v_confirmation from charge_confirmations c
   where c.user_id = p_user_id and c.idempotency_key = p_idempotency_key
   for update;
   if found then
     if v_confirmation.request_fingerprint <> p_fingerprint
        or v_confirmation.agent_connection_id is distinct from p_agent_connection_id then
-      return query select 'conflict'::text, null::uuid, null::uuid, null::text, v_confirmation.id;
+      return query select 'conflict'::text, null::uuid, null::uuid, null::text, v_confirmation.id, null::int;
       return;
     end if;
-    if v_confirmation.state in ('pending', 'approved') and v_confirmation.expires_at <= now() then
-      update charge_confirmations
-      set state = 'expired', decided_at = coalesce(decided_at, now()), pending_request = null
-      where id = v_confirmation.id;
-      v_confirmation.state := 'expired';
-    end if;
-    if v_confirmation.state = 'pending' then
-      return query select 'confirmation_required'::text, null::uuid, null::uuid, null::text, v_confirmation.id;
-      return;
-    elsif v_confirmation.state = 'declined' then
-      return query select 'confirmation_declined'::text, null::uuid, null::uuid, null::text, v_confirmation.id;
-      return;
-    elsif v_confirmation.state <> 'approved' then
-      return query select 'confirmation_expired'::text, null::uuid, null::uuid, null::text, v_confirmation.id;
+    if v_confirmation.state <> 'approved' then
+      return query select
+        case v_confirmation.state
+          when 'pending' then 'confirmation_required'
+          when 'declined' then 'confirmation_declined'
+          else 'confirmation_expired'
+        end, null::uuid, null::uuid, null::text, v_confirmation.id, null::int;
       return;
     end if;
-    update charge_confirmations set state = 'consumed', consumed_at = now()
-    where id = v_confirmation.id;
   else
     select f.generation_id into v_uncertain
     from duplicate_charge_fingerprints f
@@ -222,9 +264,21 @@ begin
           'logo_mode', p_logo_mode, 'source', p_source, 'client_name', p_client_name
         )
       ) returning * into v_confirmation;
-      return query select 'confirmation_required'::text, null::uuid, null::uuid, null::text, v_confirmation.id;
+      return query select 'confirmation_required'::text, null::uuid, null::uuid, null::text, v_confirmation.id, null::int;
       return;
     end if;
+  end if;
+
+  if p_running is not null then
+    v_retry_after := (agent_allowance(p_user_id, p_running, p_hour, p_day)->>'retry_after_seconds')::int;
+    if v_retry_after > 0 then
+      return query select 'RATE_LIMITED'::text, null::uuid, null::uuid, null::text, v_confirmation.id, v_retry_after;
+      return;
+    end if;
+  end if;
+  if v_confirmation.id is not null then
+    update charge_confirmations set state = 'consumed', consumed_at = now()
+    where id = v_confirmation.id;
   end if;
 
   insert into generation_requests (user_id, idempotency_key, fingerprint, brand_id, generation_id)
@@ -239,12 +293,14 @@ begin
     p_platform_preset::platform_preset_t, p_width, p_height,
     p_logo_mode::logo_mode_t, 'pending', p_source, p_client_name, p_client_version
   );
-  return query select 'reserved'::text, v_request.id, v_request.generation_id, v_request.state, v_confirmation.id;
+  return query select 'reserved'::text, v_request.id, v_request.generation_id, v_request.state, v_confirmation.id, null::int;
 end;
 $$;
 
 -- The agent path passes its Agent Connection, so a confirmation approved for
--- one connection cannot be used by another. Unchanged otherwise (00022).
+-- one connection cannot be used by another, and its Agent Allowance, which
+-- reserve_generation_request checks only when it would reserve. Otherwise as
+-- in 00022.
 drop function public.reserve_agent_generation(uuid, uuid, text, text, uuid, jsonb, int, int, int);
 create function public.reserve_agent_generation(p_user uuid, p_connection uuid, p_key text,
  p_fingerprint text, p_brand uuid, p_input jsonb, p_running int, p_hour int, p_day int)
@@ -253,7 +309,6 @@ declare
  c agent_connections%rowtype;
  existing generation_requests%rowtype;
  result record;
- allowance jsonb;
 begin
  if least(p_running, p_hour, p_day) < 1 then raise exception 'invalid allowance'; end if;
  perform pg_advisory_xact_lock(hashtextextended('agent-usage:' || p_user::text, 0));
@@ -270,15 +325,11 @@ begin
    if not c.spending_approved then
      return jsonb_build_object('outcome', 'SPENDING_NOT_APPROVED');
    end if;
-   allowance = agent_allowance(p_user, p_running, p_hour, p_day);
-   if (allowance->>'retry_after_seconds')::int > 0 then
-     return allowance || jsonb_build_object('outcome', 'RATE_LIMITED');
-   end if;
  end if;
  select * into result from reserve_generation_request(p_user, p_key, p_fingerprint, p_brand,
     p_input->>'prompt', p_input->>'provider', p_input->>'model', p_input->>'platform_preset',
     (p_input->>'width')::int, (p_input->>'height')::int, p_input->>'logo_mode', 'mcp',
-    c.client_name, c.client_version, p_connection);
+    c.client_name, c.client_version, p_connection, p_running, p_hour, p_day);
  if result.outcome = 'reserved' then
    update generation_requests set agent_connection_id = p_connection where id = result.request_id;
  end if;
@@ -287,15 +338,14 @@ end;
 $$;
 
 -- Sweep: expire undecided confirmations (dropping their prompt) and purge
--- confirmations and fingerprints past the 30-day window.
+-- confirmations and fingerprints past the 30-day window. Both use the time
+-- the confirmation ended, never the time of the sweep.
 create function public.purge_charge_confirmations() returns integer
 language plpgsql security definer set search_path = public as $$
 declare v_count integer;
 begin
-  update charge_confirmations
-  set state = 'expired', decided_at = coalesce(decided_at, now()), pending_request = null
-  where state in ('pending', 'approved') and expires_at <= now();
-  delete from charge_confirmations where coalesce(decided_at, created_at) < now() - interval '30 days';
+  perform expire_charge_confirmations();
+  delete from charge_confirmations c where charge_confirmation_ended_at(c) < now() - interval '30 days';
   get diagnostics v_count = row_count;
   delete from duplicate_charge_fingerprints where recorded_at < now() - interval '30 days';
   return v_count;
@@ -304,15 +354,19 @@ $$;
 
 revoke all on function public.duplicate_charge_fingerprint(text, text, text, text),
   public.record_duplicate_charge_fingerprint(),
+  public.charge_confirmation_ended_at(public.charge_confirmations),
+  public.expire_charge_confirmations(uuid, text, uuid),
+  public.cancel_brand_charge_confirmations(),
   public.backfill_duplicate_charge_fingerprints(),
   public.decide_charge_confirmation(uuid, uuid, boolean),
-  public.reserve_generation_request(uuid, text, text, uuid, text, text, text, text, int, int, text, text, text, text, uuid),
+  public.reserve_generation_request(uuid, text, text, uuid, text, text, text, text, int, int, text, text, text, text, uuid, int, int, int),
   public.reserve_agent_generation(uuid, uuid, text, text, uuid, jsonb, int, int, int),
   public.purge_charge_confirmations()
   from public, anon, authenticated;
 grant execute on function public.backfill_duplicate_charge_fingerprints(),
+  public.expire_charge_confirmations(uuid, text, uuid),
   public.decide_charge_confirmation(uuid, uuid, boolean),
-  public.reserve_generation_request(uuid, text, text, uuid, text, text, text, text, int, int, text, text, text, text, uuid),
+  public.reserve_generation_request(uuid, text, text, uuid, text, text, text, text, int, int, text, text, text, text, uuid, int, int, int),
   public.reserve_agent_generation(uuid, uuid, text, text, uuid, jsonb, int, int, int),
   public.purge_charge_confirmations()
   to service_role;

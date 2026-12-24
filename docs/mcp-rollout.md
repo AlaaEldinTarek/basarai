@@ -16,7 +16,7 @@ select count(*) as public_originals from storage.objects
 where bucket_id = 'brand-assets' and name like 'brands/%/generations/%';
 ```
 
-3. From the repository root with Supabase CLI 3.6, replace the placeholder with the intended project reference. Check the target banner and the pending files. A project at 00015 needs 00016 through 00026. A project already at 00025 needs 00026. Stop if the history differs or includes a previously tested version of the queue migrations. Never mark migrations applied just to bypass a mismatch.
+3. From the repository root with Supabase CLI 3.6, replace the placeholder with the intended project reference. Check the target banner and the pending files. A project at 00015 needs 00016 through 00027. A project already at 00025 needs 00026 and 00027, and one at 00026 needs 00027. Stop if the history differs or includes a previously tested version of the queue migrations. Never mark migrations applied just to bypass a mismatch.
 
 ```powershell
 $projectRef = 'YOUR_PROJECT_REF'
@@ -24,12 +24,13 @@ supabase db push --remote=$projectRef --dry-run
 supabase db push --remote=$projectRef
 ```
 
-4. Verify the push. Expect history through 00026, a public logo bucket, a private Generation bucket and a non-null four-argument dispatch function.
+4. Verify the push. Expect history through 00027, a public logo bucket, a private Generation bucket and a non-null four-argument dispatch function.
 
 ```sql
 select max(version) from supabase_migrations.schema_migrations;
 select id, public from storage.buckets where id in ('brand-assets', 'brand-generations');
 select to_regprocedure('public.mark_generation_dispatched(uuid,uuid,uuid,uuid)');
+select to_regprocedure('public.reserve_generation_request(uuid,text,text,uuid,text,text,text,text,int,int,text,text,text,text,uuid,int,int,int)');
 ```
 
 5. If both original counts are zero, skip the image script. Otherwise verify that every public original has a matching Generation, and investigate any discrepancy. From `backend/` with the release dependencies and the same project's environment, run `python -m app.scripts.migrate_generations_to_private --copy-only`. Use `STORAGE_BUCKET=brand-assets` and `GENERATIONS_BUCKET=brand-generations`. Require zero missing and failed files.
@@ -54,11 +55,18 @@ New provider limits use `PROVIDER_RATE_LIMITED` when the documented rejection es
 
 ## Charge Confirmation (00027)
 
-Apply migration 00027 **before deploying the backend that calls the 15-argument `reserve_generation_request`**. The migration:
+The new backend calls the 18-argument `reserve_generation_request`, and an old backend or web app does not understand the confirmation outcomes. Roll out in this order:
+
+1. Drain the old servers as in step 2 above: pause Generation creation and deletion and let in-flight calls finish.
+2. Apply 00027 (`supabase db push`, as in step 3) and check that the `to_regprocedure` query in step 4 for the 18-argument `reserve_generation_request` is not null.
+3. Set `WEB_APP_URL`, then start the matching backend and frontend together. Do not restart an old build against the migrated database.
+
+The migration:
 
 - records a duplicate-charge fingerprint (a hash of Brand, normalised prompt, provider, Platform Preset and Logo Mode, never the prompt) for every Uncertain Outcome, kept for 30 days even if the Generation is deleted;
 - backfills fingerprints for Uncertain Outcomes completed in the last 30 days;
-- adds `charge_confirmations`, gates matching requests in `reserve_generation_request`, and lets the worker sweep expire undecided confirmations after 24 hours and purge records after 30 days.
+- adds `charge_confirmations`, gates matching requests in `reserve_generation_request`, and lets the worker sweep expire undecided confirmations after 24 hours and purge records 30 days after they ended (expiry, decision, use or Brand deletion);
+- cancels a Brand's undecided and unused confirmations and drops their prompts when the Brand is deleted.
 
 Set `WEB_APP_URL` on the backend to the web app's public origin (for example `https://app.example.com`). The approval link sent to agents and the web app is `{WEB_APP_URL}/account/confirmations/{id}`; it defaults to `http://localhost:3001`.
 

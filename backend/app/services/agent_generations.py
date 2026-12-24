@@ -86,7 +86,7 @@ def reserve(conn, brand_id, key, body):
     )
     outcome = result["outcome"]
     if outcome.startswith("confirmation_"):
-        requests.raise_if_confirmation_needed(requests.reservation_from_row(result))
+        requests.raise_if_confirmation_needed(requests.reservation_from_row(result), key)
     if outcome == "RATE_LIMITED":
         raise RateLimited(result["retry_after_seconds"])
     if outcome == "NOT_FOUND":

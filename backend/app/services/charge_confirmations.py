@@ -81,7 +81,7 @@ def get(user_id: str, confirmation_id: str) -> dict:
         .execute()
         .data
     )
-    if not rows:
+    if not rows or rows[0]["state"] == "cancelled":  # its Brand was deleted
         raise _not_found()
     row = rows[0]
     return _view(row, _brand_names({row["brand_id"]}))

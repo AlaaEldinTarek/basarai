@@ -5,6 +5,8 @@ The gate itself is tested against real PostgreSQL in
 tests/db/test_charge_confirmation_db.py; these tests use the in-memory mirror.
 """
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
 from app.config import settings
@@ -72,6 +74,31 @@ def test_approving_then_resending_the_same_key_runs_once(api, db, uncertain, pro
     assert api.post(f"/me/charge-confirmations/{confirmation}/decline").json()["error"]["code"] == "CONFIRMATION_CONSUMED"
 
 
+def test_a_caller_without_an_idempotency_key_can_resend_after_approval(api, db, uncertain, provider_calls):
+    body = {"prompt": PROMPT, "provider": "openai", "platform_preset": "instagram_post"}
+    error = api.post(f"/brands/{BRAND_ID}/generate", json=body).json()["error"]
+    assert error["code"] == "CONFIRMATION_REQUIRED"
+
+    api.post(f"/me/charge-confirmations/{error['confirmation_id']}/approve")
+    resent = _send(api, error["idempotency_key"])
+
+    assert resent.status_code == 200, resent.text
+    assert len(provider_calls) == 1
+    assert len(db.tables["charge_confirmations"]) == 1
+
+
+def test_a_deleted_brands_confirmation_can_no_longer_be_read_or_decided(api, db, uncertain):
+    confirmation = _send(api, "retry").json()["error"]["confirmation_id"]
+
+    db.table("brands").delete().eq("id", BRAND_ID).execute()
+
+    assert db.tables["charge_confirmations"][0]["pending_request"] is None
+    assert api.get(f"/me/charge-confirmations/{confirmation}").status_code == 404
+    assert api.post(f"/me/charge-confirmations/{confirmation}/approve").status_code == 404
+    assert api.get("/me/charge-confirmations").json() == []
+    assert len(db.tables["duplicate_charge_fingerprints"]) == 1
+
+
 def test_a_declined_key_stays_declined(api, uncertain, provider_calls):
     confirmation = _send(api, "retry").json()["error"]["confirmation_id"]
     api.post(f"/me/charge-confirmations/{confirmation}/decline")
@@ -118,7 +145,8 @@ def test_another_user_cannot_see_or_decide_a_confirmation(api, uncertain):
 
 def test_the_sweep_expires_undecided_confirmations(api, db, uncertain):
     _send(api, "retry")
-    db.tables["charge_confirmations"][0]["expires_at"] = "2020-01-01T00:00:00+00:00"
+    expired_at = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    db.tables["charge_confirmations"][0]["expires_at"] = expired_at
 
     generation_queue.purge_charge_confirmations()
 

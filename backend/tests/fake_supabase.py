@@ -270,6 +270,10 @@ class _Query:
                         self._store.tables[child] = [
                             r for r in self._store.tables[child] if r.get("brand_id") not in gone
                         ]
+                # cancel_brand_charge_confirmations trigger in 00027.
+                for c in self._store.tables.get("charge_confirmations", []):
+                    if c["brand_id"] in gone and c["state"] in ("pending", "approved"):
+                        c.update(state="cancelled", decided_at=_iso(_now()), pending_request=None)
             return SimpleNamespace(data=[dict(r) for r in matched])
 
         matched = [dict(r) for r in self._matching()]
@@ -583,6 +587,19 @@ class FakeSupabase:
             "recorded_at": _iso(recorded_at or _now()),
         })
 
+    @staticmethod
+    def _confirmation_ended_at(c):
+        """charge_confirmation_ended_at in 00027."""
+        if c["state"] in ("pending", "approved"):
+            return _ts(c["expires_at"])
+        return _ts(c["consumed_at"] if c["state"] == "consumed" else c["decided_at"])
+
+    def _expire_confirmations(self, rows):
+        """expire_charge_confirmations in 00027: expired as of expires_at."""
+        for c in rows:
+            if c["state"] in ("pending", "approved") and _ts(c["expires_at"]) <= _now():
+                c.update(state="expired", decided_at=c["expires_at"], pending_request=None)
+
     def _confirmation_gate(self, p):
         """None to go ahead, or the outcome row that stops the reservation."""
         def stop(outcome, confirmation):
@@ -590,6 +607,12 @@ class FakeSupabase:
                      "state": None, "confirmation_id": confirmation["id"]}]
 
         confirmations = self.tables.setdefault("charge_confirmations", [])
+        retention = _now() - timedelta(days=30)
+        confirmations[:] = [
+            c for c in confirmations
+            if not (c["user_id"] == p["p_user_id"] and c["idempotency_key"] == p["p_idempotency_key"]
+                    and self._confirmation_ended_at(c) < retention)
+        ]
         confirmation = next(
             (c for c in confirmations
              if c["user_id"] == p["p_user_id"] and c["idempotency_key"] == p["p_idempotency_key"]),
@@ -599,8 +622,7 @@ class FakeSupabase:
             if (confirmation["request_fingerprint"] != p["p_fingerprint"]
                     or confirmation["agent_connection_id"] != p.get("p_agent_connection_id")):
                 return stop("conflict", confirmation)
-            if confirmation["state"] in ("pending", "approved") and _ts(confirmation["expires_at"]) <= _now():
-                confirmation.update(state="expired", pending_request=None)
+            self._expire_confirmations([confirmation])
             if confirmation["state"] == "pending":
                 return stop("confirmation_required", confirmation)
             if confirmation["state"] == "declined":
@@ -649,11 +671,10 @@ class FakeSupabase:
              if c["id"] == str(p_confirmation) and c["user_id"] == str(p_user)),
             None,
         )
-        if confirmation is None:
+        if confirmation is not None:
+            self._expire_confirmations([confirmation])
+        if confirmation is None or confirmation["state"] == "cancelled":
             return "not_found"
-        if confirmation["state"] == "pending" and _ts(confirmation["expires_at"]) <= _now():
-            confirmation.update(state="expired", decided_at=_iso(_now()), pending_request=None)
-            return "expired"
         if confirmation["state"] != "pending":
             return confirmation["state"]
         state = "approved" if p_approve else "declined"
@@ -664,10 +685,8 @@ class FakeSupabase:
         now = _now()
         cutoff = now - timedelta(days=30)
         confirmations = self.tables.setdefault("charge_confirmations", [])
-        for c in confirmations:
-            if c["state"] in ("pending", "approved") and _ts(c["expires_at"]) <= now:
-                c.update(state="expired", decided_at=c.get("decided_at") or _iso(now), pending_request=None)
-        keep = [c for c in confirmations if _ts(c.get("decided_at") or c["created_at"]) >= cutoff]
+        self._expire_confirmations(confirmations)
+        keep = [c for c in confirmations if self._confirmation_ended_at(c) >= cutoff]
         purged = len(confirmations) - len(keep)
         confirmations[:] = keep
         fingerprints = self.tables.setdefault("duplicate_charge_fingerprints", [])
