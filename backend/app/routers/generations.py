@@ -31,6 +31,8 @@ async def generate_image(
         logo_mode=body.logo_mode,
         idempotency_key=idempotency_key,
         source=GenerationSourceEnum.web,
+        based_on_generation_id=body.based_on_generation_id,
+        kind=body.kind,
     )
 
 

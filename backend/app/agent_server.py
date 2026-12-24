@@ -3,6 +3,7 @@
 import json
 import logging
 from time import monotonic
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -231,8 +232,10 @@ def register(server):
             platform_preset: PlatformPresetEnum,
             logo_mode: LogoModeEnum = LogoModeEnum.none,
             include_preview: bool = True,
+            based_on_generation_id: UUID | None = None,
+            kind: Literal["reuse"] | None = None,
         ) -> CallToolResult:
-            """May charge your OpenAI or Google account. Reuse the same key on retry. Keys persist for 30 days after completion. Ask before retrying an uncertain charge. On CONFIRMATION_REQUIRED, send the user the confirmation_url and retry with the same key after they approve."""
+            """May charge your OpenAI or Google account. Reuse the same key on retry. Keys persist for 30 days after completion. Ask before retrying an uncertain charge. On CONFIRMATION_REQUIRED, send the user the confirmation_url and retry with the same key after they approve. To build on an earlier Generation of the same Brand, pass its id as based_on_generation_id with kind "reuse"; get_generation returns its full prompt and settings to start from. Reusing an uncertain charge always needs the user's confirmation."""
             return await invoke(
                 ctx,
                 "generate_image",
@@ -244,6 +247,8 @@ def register(server):
                 platform_preset=platform_preset,
                 logo_mode=logo_mode,
                 include_preview=include_preview,
+                based_on_generation_id=based_on_generation_id,
+                kind=kind,
             )
 
 

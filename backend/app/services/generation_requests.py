@@ -28,6 +28,8 @@ CONFIRMATION_DECLINED = "confirmation_declined"
 CONFIRMATION_EXPIRED = "confirmation_expired"
 # The Brand was deleted or changed hands after the caller's ownership check.
 NOT_FOUND = "NOT_FOUND"
+# The Based-On Generation is not a final Generation of the same Brand (ADR 0006).
+BASED_ON_NOT_FOUND = "BASED_ON_NOT_FOUND"
 
 
 @dataclass(frozen=True)
@@ -52,16 +54,27 @@ def validate_key(key: str) -> str:
     return key
 
 
-def fingerprint(*, brand_id, prompt: str, provider, platform_preset, logo_mode) -> str:
-    """SHA-256 of the canonical inputs that define one intentional Generation."""
+def fingerprint(
+    *, brand_id, prompt: str, provider, platform_preset, logo_mode,
+    based_on_generation_id=None, kind=None,
+) -> str:
+    """SHA-256 of the canonical inputs that define one intentional Generation.
+
+    The Based-On Generation and its kind are included only when present, so
+    requests without one keep the fingerprints they always had.
+    """
+    inputs = {
+        "brand_id": _plain(brand_id),
+        "prompt": prompt,
+        "provider": _plain(provider),
+        "platform_preset": _plain(platform_preset),
+        "logo_mode": _plain(logo_mode),
+    }
+    if based_on_generation_id is not None:
+        inputs["based_on_generation_id"] = _plain(based_on_generation_id)
+        inputs["kind"] = _plain(kind)
     canonical = json.dumps(
-        {
-            "brand_id": _plain(brand_id),
-            "prompt": prompt,
-            "provider": _plain(provider),
-            "platform_preset": _plain(platform_preset),
-            "logo_mode": _plain(logo_mode),
-        },
+        inputs,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -117,6 +130,8 @@ def reserve(
     client_name: str | None,
     client_version: str | None,
     agent_connection_id: str | None = None,
+    based_on_generation_id=None,
+    based_on_kind: str | None = None,
 ) -> Reservation:
     """Atomically reserve the key and create its pending Generation, or report the existing request."""
     rows = (
@@ -139,6 +154,10 @@ def reserve(
                 "p_client_name": client_name,
                 "p_client_version": client_version,
                 "p_agent_connection_id": agent_connection_id,
+                "p_based_on_generation_id": (
+                    None if based_on_generation_id is None else str(based_on_generation_id)
+                ),
+                "p_based_on_kind": based_on_kind,
             },
         )
         .execute()

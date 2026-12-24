@@ -10,7 +10,12 @@ from app.core.supabase import get_service_client
 from app.models.generation import GenerateRequest
 from app.services import brands, generation_queue, generations
 from app.services import generation_requests as requests
-from app.services.errors import RateLimited, ValidationError, brand_not_found
+from app.services.errors import (
+    NotFoundError,
+    RateLimited,
+    ValidationError,
+    brand_not_found,
+)
 
 
 def limits():
@@ -47,6 +52,7 @@ def reserve(conn, brand_id, key, body):
     key = requests.validate_key(key)
     inputs = body.model_dump(mode="json")
     fingerprint = requests.fingerprint(brand_id=brand_id, **inputs)
+    based_on_kind = inputs.pop("kind")
     existing = requests.find(user, key, fingerprint)
     if existing:
         requests.raise_if_conflict(existing)
@@ -75,6 +81,7 @@ def reserve(conn, brand_id, key, body):
                 **limits(),
                 "p_input": {
                     **inputs,
+                    "based_on_kind": based_on_kind,
                     "model": plan.model,
                     "width": plan.width,
                     "height": plan.height,
@@ -91,6 +98,8 @@ def reserve(conn, brand_id, key, body):
         raise RateLimited(result["retry_after_seconds"])
     if outcome == "NOT_FOUND":
         raise brand_not_found()
+    if outcome == requests.BASED_ON_NOT_FOUND:
+        raise NotFoundError("GENERATION_NOT_FOUND", "Generation not found")
     if outcome == "conflict":
         raise ValidationError(
             "IDEMPOTENCY_CONFLICT", "Key already used with different inputs."

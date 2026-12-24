@@ -16,7 +16,7 @@ select count(*) as public_originals from storage.objects
 where bucket_id = 'brand-assets' and name like 'brands/%/generations/%';
 ```
 
-3. From the repository root with Supabase CLI 3.6, replace the placeholder with the intended project reference. Check the target banner and the pending files. A project at 00015 needs 00016 through 00027. A project already at 00025 needs 00026 and 00027, and one at 00026 needs 00027. Stop if the history differs or includes a previously tested version of the queue migrations. Never mark migrations applied just to bypass a mismatch.
+3. From the repository root with Supabase CLI 3.6, replace the placeholder with the intended project reference. Check the target banner and the pending files. A project at 00015 needs 00016 through 00028. A project already at 00025 needs 00026 through 00028, one at 00026 needs 00027 and 00028, and one at 00027 needs 00028. Stop if the history differs or includes a previously tested version of the queue migrations. Never mark migrations applied just to bypass a mismatch.
 
 ```powershell
 $projectRef = 'YOUR_PROJECT_REF'
@@ -24,13 +24,13 @@ supabase db push --remote=$projectRef --dry-run
 supabase db push --remote=$projectRef
 ```
 
-4. Verify the push. Expect history through 00027, a public logo bucket, a private Generation bucket and a non-null four-argument dispatch function.
+4. Verify the push. Expect history through 00028, a public logo bucket, a private Generation bucket and a non-null four-argument dispatch function.
 
 ```sql
 select max(version) from supabase_migrations.schema_migrations;
 select id, public from storage.buckets where id in ('brand-assets', 'brand-generations');
 select to_regprocedure('public.mark_generation_dispatched(uuid,uuid,uuid,uuid)');
-select to_regprocedure('public.reserve_generation_request(uuid,text,text,uuid,text,text,text,text,int,int,text,text,text,text,uuid,int,int,int)');
+select to_regprocedure('public.reserve_generation_request(uuid,text,text,uuid,text,text,text,text,int,int,text,text,text,text,uuid,int,int,int,uuid,text)');
 ```
 
 5. If both original counts are zero, skip the image script. Otherwise verify that every public original has a matching Generation, and investigate any discrepancy. From `backend/` with the release dependencies and the same project's environment, run `python -m app.scripts.migrate_generations_to_private --copy-only`. Use `STORAGE_BUCKET=brand-assets` and `GENERATIONS_BUCKET=brand-generations`. Require zero missing and failed files.
@@ -58,7 +58,7 @@ New provider limits use `PROVIDER_RATE_LIMITED` when the documented rejection es
 The new backend calls the 18-argument `reserve_generation_request`, and an old backend or web app does not understand the confirmation outcomes. Roll out in this order:
 
 1. Drain the old servers as in step 2 above: pause Generation creation and deletion and let in-flight calls finish.
-2. Apply 00027 (`supabase db push`, as in step 3) and check that the `to_regprocedure` query in step 4 for the 18-argument `reserve_generation_request` is not null.
+2. Apply 00027 (`supabase db push`, as in step 3) and check that `reserve_generation_request` exists. Step 4 checks the signature after 00028; on a project stopping at 00027, check the 18-argument signature `(uuid,text,text,uuid,text,text,text,text,int,int,text,text,text,text,uuid,int,int,int)` instead.
 3. Set `WEB_APP_URL`, then start the matching backend and frontend together. Do not restart an old build against the migrated database.
 
 The migration:
@@ -80,3 +80,9 @@ select count(*) from public.generations
 ```
 
 The first count should be at least the second.
+
+## Based-On Generations (00028)
+
+00028 adds `based_on_generation_id` and `based_on_kind` to Generations and replaces the 18-argument `reserve_generation_request` with a 20-argument one. Roll out as for 00027: drain the old servers, apply 00028 and check that the `to_regprocedure` query in step 4 is not null, then start the matching backend and frontend together. A backend without this change cannot reserve against the migrated database.
+
+Existing Generations get null in both columns. Deleting a Generation sets its descendants' `based_on_generation_id` to null and keeps `based_on_kind`.

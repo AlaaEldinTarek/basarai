@@ -112,3 +112,75 @@ describe('Charge Confirmation', () => {
     ])
   })
 })
+
+// Reuse (ADR 0006): the earlier inputs become editable defaults and the new
+// Generation records its Based-On Generation.
+describe('Reuse', () => {
+  const source = {
+    id: 'g1', prompt: 'A cosy coffee shop at dawn', provider: 'openai', model: 'gpt-image-2.6-flare',
+    platform_preset: 'instagram_story', width: 1080, height: 1920, logo_mode: 'none', status: 'succeeded',
+    provider_request_id: null, image_url: null, preview_url: null, download_filename: null, error_code: null,
+    error_message: null, created_at: '2026-12-01T10:00:00Z', completed_at: '2026-12-01T10:00:20Z',
+    based_on_generation_id: null, based_on_kind: null,
+  }
+
+  function mockReuse(sourceResponse: Response) {
+    const bodies: Record<string, unknown>[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/keys')) return Response.json([{ provider: 'openai', is_active: true }])
+      if (url.endsWith('/generations/g1')) return sourceResponse
+      if (!url.endsWith('/generate')) throw new Error('Unexpected request ' + url)
+      const body = JSON.parse(String(init?.body))
+      bodies.push(body)
+      return Response.json({ ...source, id: 'g2', prompt: body.prompt, based_on_generation_id: 'g1', based_on_kind: 'reuse' })
+    }))
+    window.Clerk = { loaded: true, session: { getToken: async () => 'test-session' }, signOut: vi.fn() }
+    return bodies
+  }
+
+  it('pre-fills the form and sends the Based-On Generation with the edited inputs', async () => {
+    const bodies = mockReuse(Response.json(source))
+    render(<GeneratorForm brandId="brand" brandName="Test Brand" brandHasLogo={false} reuseGenerationId="g1" />)
+
+    const prompt = screen.getByPlaceholderText<HTMLTextAreaElement>('Describe the image…')
+    await waitFor(() => expect(prompt.value).toBe('A cosy coffee shop at dawn'))
+    expect(screen.getByText(/Reusing/)).toBeTruthy()
+    fireEvent.change(prompt, { target: { value: 'A cosy coffee shop at dusk' } })
+    const generate = screen.getByRole<HTMLButtonElement>('button', { name: 'Generate' })
+    await waitFor(() => expect(generate.disabled).toBe(false))
+    fireEvent.click(generate)
+
+    await waitFor(() => expect(bodies).toHaveLength(1))
+    expect(bodies[0]).toMatchObject({
+      prompt: 'A cosy coffee shop at dusk',
+      platform_preset: 'instagram_story',
+      based_on_generation_id: 'g1',
+      kind: 'reuse',
+    })
+    expect((await screen.findByRole('link', { name: 'an earlier generation' })).getAttribute('href')).toBe(
+      '/brand/history/g1',
+    )
+  })
+
+  it('sends no Based-On Generation after Start fresh', async () => {
+    const bodies = mockReuse(Response.json(source))
+    render(<GeneratorForm brandId="brand" brandName="Test Brand" brandHasLogo={false} reuseGenerationId="g1" />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Start fresh' }))
+    const generate = screen.getByRole<HTMLButtonElement>('button', { name: 'Generate' })
+    await waitFor(() => expect(generate.disabled).toBe(false))
+    fireEvent.click(generate)
+
+    await waitFor(() => expect(bodies).toHaveLength(1))
+    expect(bodies[0]).not.toHaveProperty('based_on_generation_id')
+  })
+
+  it('says when the generation to reuse is gone', async () => {
+    mockReuse(Response.json(
+      { error: { code: 'GENERATION_NOT_FOUND', message: 'Generation not found', request_id: 't' } },
+      { status: 404 },
+    ))
+    render(<GeneratorForm brandId="brand" brandName="Test Brand" brandHasLogo={false} reuseGenerationId="g1" />)
+    expect(await screen.findByText('That generation is no longer available to reuse.')).toBeTruthy()
+  })
+})

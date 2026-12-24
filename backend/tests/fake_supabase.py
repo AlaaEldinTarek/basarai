@@ -270,6 +270,13 @@ class _Query:
                         self._store.tables[child] = [
                             r for r in self._store.tables[child] if r.get("brand_id") not in gone
                         ]
+            if self._table == "generations":
+                # ON DELETE SET NULL on based_on_generation_id (00028); the kind stays.
+                gone = {r["id"] for r in matched}
+                for g in self._store.tables.get("generations", []):
+                    if g.get("based_on_generation_id") in gone:
+                        g["based_on_generation_id"] = None
+            if self._table == "brands":
                 # cancel_brand_charge_confirmations trigger in 00027.
                 for c in self._store.tables.get("charge_confirmations", []):
                     if c["brand_id"] in gone and c["state"] in ("pending", "approved"):
@@ -600,7 +607,7 @@ class FakeSupabase:
             if c["state"] in ("pending", "approved") and _ts(c["expires_at"]) <= _now():
                 c.update(state="expired", decided_at=c["expires_at"], pending_request=None)
 
-    def _confirmation_gate(self, p):
+    def _confirmation_gate(self, p, based_on=None):
         """None to go ahead, or the outcome row that stops the reservation."""
         def stop(outcome, confirmation):
             return [{"outcome": outcome, "request_id": None, "generation_id": None,
@@ -635,12 +642,15 @@ class FakeSupabase:
             p["p_prompt"], p["p_provider"], p["p_platform_preset"], p["p_logo_mode"]
         )
         cutoff = _now() - timedelta(days=30)
-        match = next(
-            (f for f in self.tables.setdefault("duplicate_charge_fingerprints", [])
-             if f["user_id"] == p["p_user_id"] and f["brand_id"] == p["p_brand_id"]
-             and f["fingerprint"] == fingerprint and _ts(f["recorded_at"]) >= cutoff),
-            None,
-        )
+        if based_on and based_on["status"] == "failed" and based_on.get("error_code") == "PROVIDER_OUTCOME_UNKNOWN":
+            match = {"generation_id": based_on["id"]}  # always, whatever the inputs (00028)
+        else:
+            match = next(
+                (f for f in self.tables.setdefault("duplicate_charge_fingerprints", [])
+                 if f["user_id"] == p["p_user_id"] and f["brand_id"] == p["p_brand_id"]
+                 and f["fingerprint"] == fingerprint and _ts(f["recorded_at"]) >= cutoff),
+                None,
+            )
         if match is None:
             return None
         confirmation = {
@@ -656,6 +666,8 @@ class FakeSupabase:
                 "prompt": p["p_prompt"], "provider": p["p_provider"],
                 "platform_preset": p["p_platform_preset"], "logo_mode": p["p_logo_mode"],
                 "source": p["p_source"], "client_name": p.get("p_client_name"),
+                "based_on_generation_id": p.get("p_based_on_generation_id"),
+                "based_on_kind": p.get("p_based_on_kind"),
             },
             "created_at": _iso(_now()),
             "expires_at": _iso(_now() + timedelta(hours=24)),
@@ -730,7 +742,18 @@ class FakeSupabase:
         if not owned:
             return [{"outcome": "NOT_FOUND", "request_id": None, "generation_id": None,
                      "state": None, "confirmation_id": None}]
-        stopped = self._confirmation_gate(p)
+        based_on = None
+        if p.get("p_based_on_generation_id"):
+            based_on = next(
+                (g for g in self.tables.get("generations", [])
+                 if g["id"] == p["p_based_on_generation_id"] and g["brand_id"] == p["p_brand_id"]
+                 and g["status"] in ("succeeded", "failed")),
+                None,
+            )
+            if based_on is None:
+                return [{"outcome": "BASED_ON_NOT_FOUND", "request_id": None, "generation_id": None,
+                         "state": None, "confirmation_id": None}]
+        stopped = self._confirmation_gate(p, based_on)
         if stopped is not None:
             return stopped
         generation_id = str(uuid4())
@@ -761,6 +784,8 @@ class FakeSupabase:
                 "source": p["p_source"],
                 "client_name": p.get("p_client_name"),
                 "client_version": p.get("p_client_version"),
+                "based_on_generation_id": p.get("p_based_on_generation_id"),
+                "based_on_kind": p.get("p_based_on_kind"),
                 "provider_request_id": None,
                 "image_path": None,
                 "error_code": None,

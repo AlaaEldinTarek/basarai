@@ -273,7 +273,15 @@ def build_generation_response(row: dict, brand_name: str) -> GenerationResponse:
         error_message=row.get("error_message"),
         created_at=row["created_at"],
         completed_at=row.get("completed_at"),
+        **_based_on(row),
     )
+
+
+def _based_on(row: dict) -> dict:
+    return {
+        "based_on_generation_id": row.get("based_on_generation_id"),
+        "based_on_kind": row.get("based_on_kind"),
+    }
 
 
 def build_history_item(
@@ -318,6 +326,7 @@ def build_detail_response(row: dict, brand_name: str) -> GenerationDetailRespons
         error_message=row.get("error_message"),
         created_at=row["created_at"],
         completed_at=row.get("completed_at"),
+        **_based_on(row),
     )
 
 
@@ -382,6 +391,8 @@ async def generate(
     source: GenerationSourceEnum,
     client_name: str | None = None,
     client_version: str | None = None,
+    based_on_generation_id=None,
+    kind: str | None = None,
 ) -> GenerationResponse:
     """Queue one Generation Request for an owned brand and wait for its outcome.
 
@@ -404,6 +415,8 @@ async def generate(
         provider=provider,
         platform_preset=platform_preset,
         logo_mode=logo_mode,
+        based_on_generation_id=based_on_generation_id,
+        kind=kind,
     )
     existing = await asyncio.to_thread(generation_requests.find, user_id, key, fingerprint)
     if existing is not None:
@@ -429,9 +442,13 @@ async def generate(
         source=GenerationSourceEnum(source).value,
         client_name=client_name,
         client_version=client_version,
+        based_on_generation_id=based_on_generation_id,
+        based_on_kind=kind,
     )
     if reservation.outcome == generation_requests.NOT_FOUND:
         raise brand_not_found()
+    if reservation.outcome == generation_requests.BASED_ON_NOT_FOUND:
+        raise _generation_not_found()
     generation_requests.raise_if_confirmation_needed(reservation, key)
     if reservation.outcome != generation_requests.RESERVED:
         return await _replay(reservation, brand_id, brand_name)
