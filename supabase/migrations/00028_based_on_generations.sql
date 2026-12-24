@@ -14,7 +14,10 @@ create index idx_generations_based_on on public.generations (based_on_generation
   where based_on_generation_id is not null;
 
 -- reserve_generation_request (00027) gains the Based-On Generation. It must be
--- a final Generation of the same Brand ('BASED_ON_NOT_FOUND' otherwise), and
+-- a final Generation of the same Brand ('BASED_ON_NOT_FOUND' otherwise) before
+-- a confirmation is created, shown as pending or used, or anything is
+-- reserved. Replays, fingerprint conflicts and recorded declines or expiries
+-- answer first, so deleting the source never masks them. And
 -- building on an Uncertain Outcome always needs a Charge Confirmation, even
 -- with changed inputs. Everything else is as in 00027.
 drop function public.reserve_generation_request(uuid, text, text, uuid, text, text, text, text, int, int, text, text, text, text, uuid, int, int, int);
@@ -75,20 +78,6 @@ begin
     return;
   end if;
 
-  -- The Based-On Generation must be a final Generation of the same Brand.
-  -- Anything else is reported as not found, so its existence isn't revealed.
-  -- Held FOR SHARE so it cannot be deleted while this request decides.
-  if p_based_on_generation_id is not null then
-    select * into v_based_on from generations g
-    where g.id = p_based_on_generation_id and g.brand_id = p_brand_id
-      and g.status in ('succeeded', 'failed')
-    for share;
-    if not found then
-      return query select 'BASED_ON_NOT_FOUND'::text, null::uuid, null::uuid, null::text, null::uuid, null::int;
-      return;
-    end if;
-  end if;
-
   delete from charge_confirmations c
   where c.user_id = p_user_id and c.idempotency_key = p_idempotency_key
     and charge_confirmation_ended_at(c) < now() - interval '30 days';
@@ -102,15 +91,37 @@ begin
       return query select 'conflict'::text, null::uuid, null::uuid, null::text, v_confirmation.id, null::int;
       return;
     end if;
-    if v_confirmation.state <> 'approved' then
+    -- A recorded decline or expiry keeps answering for this key even if the
+    -- Based-On Generation has since been deleted (ADR 0005).
+    if v_confirmation.state not in ('pending', 'approved') then
       return query select
-        case v_confirmation.state
-          when 'pending' then 'confirmation_required'
-          when 'declined' then 'confirmation_declined'
-          else 'confirmation_expired'
-        end, null::uuid, null::uuid, null::text, v_confirmation.id, null::int;
+        case v_confirmation.state when 'declined' then 'confirmation_declined' else 'confirmation_expired' end,
+        null::uuid, null::uuid, null::text, v_confirmation.id, null::int;
       return;
     end if;
+  end if;
+
+  -- Only now, before asking for or using an approval and before reserving:
+  -- the Based-On Generation must be a final Generation of the same Brand.
+  -- Anything else is reported as not found, so its existence isn't revealed.
+  -- Held FOR SHARE so it cannot be deleted while this request decides.
+  if p_based_on_generation_id is not null then
+    select * into v_based_on from generations g
+    where g.id = p_based_on_generation_id and g.brand_id = p_brand_id
+      and g.status in ('succeeded', 'failed')
+    for share;
+    if not found then
+      return query select 'BASED_ON_NOT_FOUND'::text, null::uuid, null::uuid, null::text, null::uuid, null::int;
+      return;
+    end if;
+  end if;
+
+  if v_confirmation.id is not null then
+    if v_confirmation.state = 'pending' then
+      return query select 'confirmation_required'::text, null::uuid, null::uuid, null::text, v_confirmation.id, null::int;
+      return;
+    end if;
+    -- approved: consumed below once the allowance allows it
   else
     -- Building on an Uncertain Outcome needs confirmation whatever the
     -- inputs are now (ADR 0005); otherwise only matching inputs do.

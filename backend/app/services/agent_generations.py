@@ -46,13 +46,68 @@ def blockers(connection):
     return reasons
 
 
-def reserve(conn, brand_id, key, body):
+# Inputs a Reuse copies from its Based-On Generation when the caller omits them.
+INHERITED = ("prompt", "provider", "platform_preset", "logo_mode")
+_FINAL = ("succeeded", "failed")
+
+
+def _value(value):
+    return getattr(value, "value", value)
+
+
+def requested_inputs(inputs: dict) -> dict:
+    """What the caller asked for, which the idempotency fingerprint covers.
+
+    An ordinary request needs prompt, provider and Platform Preset, defaults
+    Logo Mode to none and keeps the fingerprint it always had. A Reuse keeps
+    omitted inputs as null, so a retry with the same arguments matches even
+    after its Based-On Generation is deleted.
+    """
+    if inputs.get("based_on_generation_id") is None:
+        if any(inputs.get(field) is None for field in ("prompt", "provider", "platform_preset")):
+            raise ValidationError(
+                "VALIDATION_ERROR",
+                "prompt, provider and platform_preset are required without based_on_generation_id",
+            )
+        given = {k: v for k, v in inputs.items() if v is not None}
+        return GenerateRequest(**given).model_dump(mode="json")
+    prompt = inputs.get("prompt")
+    return {
+        "prompt": prompt.strip() if prompt is not None else None,
+        **{field: _value(inputs.get(field)) for field in INHERITED[1:]},
+        "based_on_generation_id": str(inputs["based_on_generation_id"]),
+        "kind": inputs.get("kind") or "reuse",
+    }
+
+
+def effective_inputs(brand_id, requested: dict) -> GenerateRequest | None:
+    """The inputs to run: a Reuse's omitted ones come from its Based-On Generation.
+
+    None when the Based-On Generation is not a final Generation of this Brand.
+    The reservation then reports it as not found, unless a recorded outcome for
+    this key answers first.
+    """
+    if requested.get("based_on_generation_id") is None:
+        return GenerateRequest(**requested)
+    try:
+        source = generations.find_generation(brand_id, requested["based_on_generation_id"])
+    except NotFoundError:
+        return None
+    if source["status"] not in _FINAL:
+        return None
+    return GenerateRequest(
+        **{field: source[field] if requested[field] is None else requested[field] for field in INHERITED},
+        based_on_generation_id=requested["based_on_generation_id"],
+        kind=requested["kind"],
+    )
+
+
+def reserve(conn, brand_id, key, inputs):
     user = conn["user_id"]
     owned = brands.get_owned_brand(user, brand_id, for_agent=True)
     key = requests.validate_key(key)
-    inputs = body.model_dump(mode="json")
-    fingerprint = requests.fingerprint(brand_id=brand_id, **inputs)
-    based_on_kind = inputs.pop("kind")
+    requested = requested_inputs(inputs)
+    fingerprint = requests.fingerprint(brand_id=brand_id, **requested)
     existing = requests.find(user, key, fingerprint)
     if existing:
         requests.raise_if_conflict(existing)
@@ -62,12 +117,25 @@ def reserve(conn, brand_id, key, body):
         raise ValidationError(
             reasons[0], "Enable generation permissions in Connected agents."
         )
-    plan = generations.validate_generation_request(
-        owned,
-        provider=body.provider,
-        platform_preset=body.platform_preset,
-        logo_mode=body.logo_mode,
-    )
+    body = effective_inputs(brand_id, requested)
+    if body is None:
+        # Let the reservation answer: a recorded decline, expiry or conflict
+        # for this key still wins; otherwise the source is not found.
+        run = {**requested, "model": None, "width": None, "height": None}
+    else:
+        plan = generations.validate_generation_request(
+            owned,
+            provider=body.provider,
+            platform_preset=body.platform_preset,
+            logo_mode=body.logo_mode,
+        )
+        run = {
+            **body.model_dump(mode="json"),
+            "model": plan.model,
+            "width": plan.width,
+            "height": plan.height,
+        }
+    run["based_on_kind"] = run.pop("kind")
     result = (
         get_service_client()
         .rpc(
@@ -79,13 +147,7 @@ def reserve(conn, brand_id, key, body):
                 "p_key": key,
                 "p_fingerprint": fingerprint,
                 **limits(),
-                "p_input": {
-                    **inputs,
-                    "based_on_kind": based_on_kind,
-                    "model": plan.model,
-                    "width": plan.width,
-                    "height": plan.height,
-                },
+                "p_input": run,
             },
         )
         .execute()
@@ -126,9 +188,8 @@ def poll(user, brand_id, generation_id):
 
 
 async def enqueue(conn, brand_id, idempotency_key, include_preview, **inputs):
-    body = GenerateRequest(**inputs)
     gid, replay = await run_in_threadpool(
-        reserve, conn, brand_id, idempotency_key, body
+        reserve, conn, brand_id, idempotency_key, inputs
     )
     if not replay:
         await generation_queue.notify_enqueued()

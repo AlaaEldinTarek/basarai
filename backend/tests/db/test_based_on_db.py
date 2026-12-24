@@ -190,3 +190,53 @@ def test_a_link_needs_a_kind_and_the_kind_is_checked(db, account):
         db.execute("update generations set based_on_generation_id=%s where id=%s", (source, generation_id))
     with pytest.raises(CheckViolation):
         db.execute("update generations set based_on_kind='remix' where id=%s", (generation_id,))
+
+
+# --- recorded outcomes after the source is deleted (Codex review of 5705f4e) --
+
+
+def gated_reuse(db, account, key):
+    uncertain = reserve(db, account, "uncertain-" + key)["generation_id"]
+    make_uncertain(db, uncertain)
+    confirmation = reserve(db, account, key, based_on=uncertain, prompt="Something new")["confirmation_id"]
+    return uncertain, confirmation
+
+
+def test_a_recorded_decline_survives_the_sources_deletion(db, account):
+    uncertain, confirmation = gated_reuse(db, account, "declined")
+    decide(db, account, confirmation, approve=False)
+    db.execute("delete from generations where id=%s", (uncertain,))
+
+    again = reserve(db, account, "declined", based_on=uncertain, prompt="Something new")
+
+    assert again["outcome"] == "confirmation_declined"
+    assert again["confirmation_id"] == confirmation
+
+
+def test_a_recorded_expiry_survives_the_sources_deletion(db, account):
+    uncertain, confirmation = gated_reuse(db, account, "expired")
+    db.execute("update charge_confirmations set expires_at=now()-interval '1 second' where id=%s", (confirmation,))
+    db.execute("delete from generations where id=%s", (uncertain,))
+
+    assert reserve(db, account, "expired", based_on=uncertain, prompt="Something new")["outcome"] == (
+        "confirmation_expired")
+
+
+def test_a_fingerprint_conflict_survives_the_sources_deletion(db, account):
+    uncertain, _confirmation = gated_reuse(db, account, "conflict")
+    db.execute("delete from generations where id=%s", (uncertain,))
+
+    assert reserve(db, account, "conflict", based_on=uncertain, prompt="Changed")["outcome"] == "conflict"
+
+
+@pytest.mark.parametrize("approve", [False, True], ids=["pending", "approved"])
+def test_a_live_confirmation_needs_its_source_to_still_exist(db, account, approve):
+    uncertain, confirmation = gated_reuse(db, account, "live")
+    if approve:
+        decide(db, account, confirmation)
+    db.execute("delete from generations where id=%s", (uncertain,))
+
+    again = reserve(db, account, "live", based_on=uncertain, prompt="Something new")
+
+    assert again["outcome"] == "BASED_ON_NOT_FOUND"
+    assert count(db, "generation_requests", user_id=account[0], idempotency_key="live") == 0

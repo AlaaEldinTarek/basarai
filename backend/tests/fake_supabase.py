@@ -607,11 +607,22 @@ class FakeSupabase:
             if c["state"] in ("pending", "approved") and _ts(c["expires_at"]) <= _now():
                 c.update(state="expired", decided_at=c["expires_at"], pending_request=None)
 
-    def _confirmation_gate(self, p, based_on=None):
+    def _confirmation_gate(self, p):
         """None to go ahead, or the outcome row that stops the reservation."""
         def stop(outcome, confirmation):
             return [{"outcome": outcome, "request_id": None, "generation_id": None,
-                     "state": None, "confirmation_id": confirmation["id"]}]
+                     "state": None, "confirmation_id": confirmation["id"] if confirmation else None}]
+
+        # 00028: checked after recorded outcomes, before any approval is asked for or used.
+        based_on, based_on_missing = None, False
+        if p.get("p_based_on_generation_id"):
+            based_on = next(
+                (g for g in self.tables.get("generations", [])
+                 if g["id"] == p["p_based_on_generation_id"] and g["brand_id"] == p["p_brand_id"]
+                 and g["status"] in ("succeeded", "failed")),
+                None,
+            )
+            based_on_missing = based_on is None
 
         confirmations = self.tables.setdefault("charge_confirmations", [])
         retention = _now() - timedelta(days=30)
@@ -630,14 +641,18 @@ class FakeSupabase:
                     or confirmation["agent_connection_id"] != p.get("p_agent_connection_id")):
                 return stop("conflict", confirmation)
             self._expire_confirmations([confirmation])
-            if confirmation["state"] == "pending":
-                return stop("confirmation_required", confirmation)
             if confirmation["state"] == "declined":
                 return stop("confirmation_declined", confirmation)
-            if confirmation["state"] != "approved":
+            if confirmation["state"] not in ("pending", "approved"):
                 return stop("confirmation_expired", confirmation)
+            if based_on_missing:
+                return stop("BASED_ON_NOT_FOUND", None)
+            if confirmation["state"] == "pending":
+                return stop("confirmation_required", confirmation)
             confirmation.update(state="consumed", consumed_at=_iso(_now()))
             return None
+        if based_on_missing:
+            return stop("BASED_ON_NOT_FOUND", None)
         fingerprint = self.duplicate_charge_fingerprint(
             p["p_prompt"], p["p_provider"], p["p_platform_preset"], p["p_logo_mode"]
         )
@@ -742,18 +757,7 @@ class FakeSupabase:
         if not owned:
             return [{"outcome": "NOT_FOUND", "request_id": None, "generation_id": None,
                      "state": None, "confirmation_id": None}]
-        based_on = None
-        if p.get("p_based_on_generation_id"):
-            based_on = next(
-                (g for g in self.tables.get("generations", [])
-                 if g["id"] == p["p_based_on_generation_id"] and g["brand_id"] == p["p_brand_id"]
-                 and g["status"] in ("succeeded", "failed")),
-                None,
-            )
-            if based_on is None:
-                return [{"outcome": "BASED_ON_NOT_FOUND", "request_id": None, "generation_id": None,
-                         "state": None, "confirmation_id": None}]
-        stopped = self._confirmation_gate(p, based_on)
+        stopped = self._confirmation_gate(p)
         if stopped is not None:
             return stopped
         generation_id = str(uuid4())

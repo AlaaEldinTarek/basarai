@@ -283,3 +283,125 @@ def test_rest_history_keeps_the_prompt_excerpt(api):
     [item] = [i for i in api.get(f"/brands/{BRAND_ID}/generations").json()["items"] if i["id"] == GEN_ID]
 
     assert item["prompt_excerpt"] == "A cosy coffee shop at dawn"
+
+
+# --- MCP: uncertain sources and inherited inputs (Codex review of 5705f4e) ----
+
+
+def _generation_row(fake, request):
+    return next(g for g in fake.tables["generations"] if g["id"] == request["generation_id"])
+
+
+def test_mcp_get_generation_keeps_an_uncertain_sources_inputs_beside_the_warning(agent):
+    client, fake = agent
+    source = next(g for g in fake.tables["generations"] if g["id"] == UNCERTAIN_ID)
+    source.update(prompt="Coffee in the rain", platform_preset="instagram_story", logo_mode="prompt",
+                  based_on_generation_id=GEN_ID, based_on_kind="reuse")
+
+    result = call(client, "get_generation", "generations:read", brand_id=B, generation_id=UNCERTAIN_ID,
+                  include_preview=False).json()["result"]
+
+    assert not result.get("isError")
+    body = result["structuredContent"]
+    assert (body["prompt"], body["provider"], body["platform_preset"], body["logo_mode"]) == (
+        "Coffee in the rain", "openai", "instagram_story", "prompt")
+    assert (body["based_on_generation_id"], body["based_on_kind"]) == (GEN_ID, "reuse")
+    assert body["warning_code"] == "PROVIDER_OUTCOME_UNKNOWN" and body["requires_user_confirmation"]
+    assert "may have charged you" in result["content"][0]["text"]
+
+
+def test_mcp_generate_image_still_fails_on_an_uncertain_outcome(agent, monkeypatch):
+    client, _ = agent
+    monkeypatch.setattr(
+        "app.services.agent_generations.poll",
+        lambda *a: {"id": UNCERTAIN_ID, "status": "failed", "error_code": "PROVIDER_OUTCOME_UNKNOWN"},
+    )
+
+    result = _agent_generate(client, "paid")
+
+    assert result["isError"] and result["structuredContent"]["code"] == "PROVIDER_OUTCOME_UNKNOWN"
+    assert result["structuredContent"]["requires_user_confirmation"]
+
+
+def _reuse_only(client, key, based_on=GEN_ID, **args):
+    return call(
+        client, "generate_image", "generations:read,generations:write", brand_id=B, idempotency_key=key,
+        based_on_generation_id=based_on, **args,
+    ).json()["result"]
+
+
+def test_mcp_reuse_with_only_the_source_copies_all_its_inputs(agent):
+    client, fake = agent
+    fake.tables["generations"][0].update(platform_preset="instagram_story", logo_mode="prompt")
+
+    _reuse_only(client, "copy")
+
+    [request] = fake.tables["generation_requests"]
+    copied = _generation_row(fake, request)
+    assert (copied["prompt"], copied["provider"], copied["platform_preset"], copied["logo_mode"]) == (
+        LONG_PROMPT.strip(), "openai", "instagram_story", "prompt")
+    assert (copied["width"], copied["height"]) == (1080, 1920)
+    assert (copied["based_on_generation_id"], copied["based_on_kind"]) == (GEN_ID, "reuse")
+
+
+def test_mcp_reuse_honours_explicit_overrides_including_logo_mode_none(agent):
+    client, fake = agent
+    fake.tables["generations"][0].update(platform_preset="instagram_story", logo_mode="prompt")
+
+    _reuse_only(client, "override", prompt="  Coffee at dawn ", logo_mode="none")
+
+    [request] = fake.tables["generation_requests"]
+    copied = _generation_row(fake, request)
+    assert (copied["prompt"], copied["platform_preset"], copied["logo_mode"]) == (
+        "Coffee at dawn", "instagram_story", "none")
+
+
+def test_mcp_reuse_retries_with_the_same_arguments_replay(agent):
+    client, fake = agent
+    _reuse_only(client, "again", prompt="Coffee at dawn")
+
+    fake.table("generations").delete().eq("id", GEN_ID).execute()  # the source goes away
+    replay = _reuse_only(client, "again", prompt="Coffee at dawn")
+    changed = _reuse_only(client, "again", prompt="Coffee at noon")
+
+    assert len(fake.tables["generation_requests"]) == 1
+    assert replay["structuredContent"].get("code") != "IDEMPOTENCY_CONFLICT"
+    assert changed["structuredContent"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+
+def test_mcp_reuse_of_an_uncertain_source_with_no_overrides_runs_once_after_approval(agent):
+    client, fake = agent
+
+    gated = _reuse_only(client, "approve-me", based_on=UNCERTAIN_ID)["structuredContent"]
+    assert gated["code"] == "CONFIRMATION_REQUIRED"
+    assert not fake.tables.get("generation_requests")
+
+    fake._rpc_decide_charge_confirmation("mine", gated["confirmation_id"], True)
+    _reuse_only(client, "approve-me", based_on=UNCERTAIN_ID)
+
+    [request] = fake.tables["generation_requests"]
+    copied = _generation_row(fake, request)
+    assert copied["prompt"] == "A cosy coffee shop at dawn"  # inherited from the uncertain source
+    assert copied["based_on_generation_id"] == UNCERTAIN_ID
+    assert fake.tables["charge_confirmations"][0]["state"] == "consumed"
+
+
+def test_mcp_a_recorded_decline_survives_the_sources_deletion(agent):
+    client, fake = agent
+    gated = _reuse_only(client, "declined", based_on=UNCERTAIN_ID)["structuredContent"]
+    fake._rpc_decide_charge_confirmation("mine", gated["confirmation_id"], False)
+    fake.table("generations").delete().eq("id", UNCERTAIN_ID).execute()
+
+    result = _reuse_only(client, "declined", based_on=UNCERTAIN_ID)
+
+    assert result["structuredContent"]["code"] == "CONFIRMATION_DECLINED"
+
+
+def test_mcp_a_new_image_still_needs_its_inputs(agent):
+    client, fake = agent
+
+    result = call(client, "generate_image", "generations:read,generations:write", brand_id=B,
+                  idempotency_key="bare", provider="openai", platform_preset="instagram_post").json()["result"]
+
+    assert result["structuredContent"]["code"] == "VALIDATION_ERROR"
+    assert not fake.tables.get("generation_requests")
