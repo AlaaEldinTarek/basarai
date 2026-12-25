@@ -297,3 +297,53 @@ def test_mcp_deleting_the_source_while_queued_cancels_and_refunds_before_dispatc
     assert made.get("dispatched_at") is None and made["based_on_kind"] == "edit"
     assert fake.tables["generation_requests"][0]["refunded_at"] is not None
     assert edits.calls == []
+
+
+def test_the_web_form_uses_the_same_note_limit():
+    # frontend/lib/based-on.ts holds the same number.
+    assert MAX_VARIATION_NOTE == 3865
+
+
+REFUSED_NOTES = {"short": "ab", "blank": "   ", "long": "n" * (MAX_VARIATION_NOTE + 1)}
+
+
+@pytest.mark.parametrize("note", REFUSED_NOTES.values(), ids=REFUSED_NOTES.keys())
+def test_the_web_refuses_a_short_blank_or_long_variation_note(api, db, sources, edits, note):
+    resp = _send(api, "web-note", "variation", prompt=note)
+
+    assert resp.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert not db.tables.get("generation_requests") and edits.calls == []
+
+
+@pytest.mark.parametrize("note", REFUSED_NOTES.values(), ids=REFUSED_NOTES.keys())
+def test_mcp_refuses_the_same_variation_notes(agent, edits, note):
+    client, fake = agent
+
+    error = _agent(client, "mcp-note", kind="variation", prompt=note)
+
+    assert error["code"] == "VALIDATION_ERROR"
+    assert not fake.tables.get("generation_requests") and edits.calls == []
+
+
+def test_mcp_a_variation_note_is_trimmed_and_may_use_the_whole_limit(agent, edits):
+    client, fake = agent
+    note = "n" * MAX_VARIATION_NOTE
+
+    result = _agent(client, "long-note", kind="variation", prompt=f"  {note}  ")
+
+    assert result["status"] == "succeeded", result
+    assert _made(fake, "long-note")["prompt"] == f"{VARIATION_INSTRUCTION}\n\nNote: {note}"
+
+
+def test_mcp_an_edit_repeating_an_uncertain_outcome_needs_confirmation(agent, edits):
+    client, fake = agent
+    fake.record_uncertain_outcome(
+        {"id": UNCERTAIN_ID, "brand_id": B, "prompt": INSTRUCTION, "provider": "openai",
+         "platform_preset": "facebook_post", "logo_mode": "none"},  # the inputs the Edit copies
+        "mine",
+    )
+
+    error = _agent(client, "repeat", kind="edit", prompt=INSTRUCTION)
+
+    assert error["code"] == "CONFIRMATION_REQUIRED" and error["confirmation_url"]
+    assert not fake.tables.get("generation_requests") and edits.calls == []

@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { GeneratorForm } from './generator-form'
 import { CONFIRM_MESSAGE } from '@/hooks/use-generate'
+import { MAX_VARIATION_NOTE } from '@/lib/based-on'
 
 const providerMessage = "The provider has reported a rate or quota limit. Check your provider account, limits and billing. Basar's Agent Allowance was not the cause."
 
@@ -237,6 +238,19 @@ describe('Variation and Edit', () => {
     expect((await screen.findByRole('link', { name: 'an earlier generation' })).getAttribute('href')).toBe(
       '/brand/history/g1',
     )
+  })
+
+  it('stops a Variation note at the limit the server accepts', async () => {
+    mockSource()
+    renderKind('variation')
+
+    const note = await screen.findByLabelText<HTMLTextAreaElement>('Note (optional)')
+    const generate = screen.getByRole<HTMLButtonElement>('button', { name: 'Generate' })
+    fireEvent.change(note, { target: { value: 'n'.repeat(MAX_VARIATION_NOTE) } })
+    await waitFor(() => expect(generate.disabled).toBe(false))
+    expect(screen.getByText(`${MAX_VARIATION_NOTE} / ${MAX_VARIATION_NOTE}`)).toBeTruthy()
+    fireEvent.change(note, { target: { value: 'n'.repeat(MAX_VARIATION_NOTE + 1) } })
+    await waitFor(() => expect(generate.disabled).toBe(true))
   })
 
   it('needs an instruction for an Edit and sends it', async () => {

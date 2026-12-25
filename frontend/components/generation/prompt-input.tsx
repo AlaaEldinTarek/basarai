@@ -10,10 +10,11 @@ interface PromptInputProps {
   disabled?: boolean
   label?: string
   placeholder?: string
+  /** The longest text the server accepts. */
+  max?: number
 }
 
 const MIN = 3
-const MAX = 4000
 
 export function PromptInput({
   value,
@@ -21,11 +22,12 @@ export function PromptInput({
   disabled,
   label = 'Prompt',
   placeholder = 'Describe the image…',
+  max = 4000,
 }: PromptInputProps) {
   const length = value.length
   const trimmed = value.trim().length
   const tooShort = trimmed > 0 && trimmed < MIN
-  const tooLong = trimmed > MAX
+  const tooLong = trimmed > max
 
   return (
     <div className="flex flex-col gap-2">
@@ -38,7 +40,7 @@ export function PromptInput({
           aria-label={label}
           placeholder={placeholder}
           className="min-h-[128px] pb-7 text-[15px] leading-[1.5]"
-          maxLength={MAX + 200}
+          maxLength={max + 200}
         />
         <span
           className={cn(
@@ -46,7 +48,7 @@ export function PromptInput({
             (tooShort || tooLong) && 'text-destructive',
           )}
         >
-          {length} / {MAX}
+          {length} / {max}
         </span>
       </div>
       {tooShort && (

@@ -7,7 +7,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from tests.db.test_based_on_db import fingerprint, finished, reserve
-from tests.db.test_charge_confirmation_db import account, count, make_uncertain  # noqa: F401
+from tests.db.test_charge_confirmation_db import account, count, decide, make_uncertain  # noqa: F401
 
 KINDS = ["variation", "edit"]
 
@@ -52,7 +52,7 @@ SOURCES = {"reuse-only": _reuse_only, "failed": _failed, "uncertain": _uncertain
 
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("make_source", SOURCES.values(), ids=SOURCES.keys())
-def test_a_source_without_a_clean_image_reserves_and_asks_nothing(db, account, kind, make_source):
+def test_a_source_without_a_clean_image_reserves_nothing_and_asks_nothing(db, account, kind, make_source):
     source = make_source(db, account)
     user = account[0]
     requests_before = count(db, "generation_requests", user_id=user)
@@ -111,3 +111,56 @@ def test_the_agent_path_checks_eligibility_too(db, account):
 
     assert result["outcome"] == "SOURCE_IMAGE_UNAVAILABLE"
     assert count(db, "generation_requests", user_id=user, idempotency_key=key) == 0
+
+
+def _decline(db, account, confirmation_id):
+    decide(db, account, confirmation_id, approve=False)
+
+
+def _expire(db, _account, confirmation_id):
+    db.execute("update charge_confirmations set expires_at = now() - interval '1 second' where id=%s",
+               (confirmation_id,))
+
+
+ENDINGS = {"declined": (_decline, "confirmation_declined"), "expired": (_expire, "confirmation_expired")}
+
+
+@pytest.mark.parametrize("ending", ENDINGS.values(), ids=ENDINGS.keys())
+def test_a_recorded_confirmation_outcome_answers_before_the_eligibility_check(db, account, ending):
+    end, outcome = ending
+    source = eligible(db, account)
+    make_uncertain(db, reserve(db, account, "uncertain")["generation_id"])  # same inputs as the Edit
+    asked = reserve(db, account, "edit", based_on=source, kind="edit")
+    assert asked["outcome"] == "confirmation_required"
+    end(db, account, asked["confirmation_id"])
+    with_clean_image(db, source, available=False)
+
+    again = reserve(db, account, "edit", based_on=source, kind="edit")
+
+    assert again["outcome"] == outcome
+
+
+def _reserve_agent_edit(db, account, key, source, running):
+    user, connection, brand = account
+    prompt = "Make it autumn"
+    params = Jsonb({
+        "prompt": prompt, "provider": "openai", "model": "gpt-image-2.6-flare", "platform_preset": "instagram_post",
+        "width": 1080, "height": 1080, "logo_mode": "none",
+        "based_on_generation_id": str(source), "based_on_kind": "edit",
+    })
+    return db.execute(
+        "select reserve_agent_generation(%s,%s,%s,%s,%s,%s,%s,20,100)",
+        (user, connection, key, fingerprint(key, prompt, source), brand, params, running),
+    ).fetchone()[0]
+
+
+def test_an_agent_edit_counts_against_the_agent_allowance(db, account):
+    source = eligible(db, account)
+
+    first = _reserve_agent_edit(db, account, "first-edit", source, running=1)
+    second = _reserve_agent_edit(db, account, "second-edit", source, running=1)
+
+    assert first["outcome"] == "reserved"
+    assert second["outcome"] == "RATE_LIMITED"
+    assert count(db, "generation_requests", user_id=account[0], idempotency_key="second-edit") == 0
+

@@ -19,17 +19,26 @@ _NOTE_PREFIX = "\n\nNote: "
 MAX_VARIATION_NOTE = 4000 - len(VARIATION_INSTRUCTION) - len(_NOTE_PREFIX)
 
 
+MIN_VARIATION_NOTE = 3  # the same minimum as any prompt
+
+
 def instruction(kind: str | None, prompt: str | None) -> str | None:
-    """The prompt to store and send: a Variation's fixed instruction plus any note."""
+    """The prompt to store and send: a Variation's fixed instruction plus any note.
+
+    Web and MCP both pass the note as sent, so it is checked here, trimmed,
+    against the same limits on both.
+    """
     if kind != "variation":
         return prompt
     if prompt is None:
         return VARIATION_INSTRUCTION
-    if len(prompt) > MAX_VARIATION_NOTE:
+    note = prompt.strip()
+    if not MIN_VARIATION_NOTE <= len(note) <= MAX_VARIATION_NOTE:
         raise ValidationError(
-            "VALIDATION_ERROR", f"A Variation's note must be at most {MAX_VARIATION_NOTE} characters."
+            "VALIDATION_ERROR",
+            f"A Variation's note must be {MIN_VARIATION_NOTE} to {MAX_VARIATION_NOTE} characters, or left out.",
         )
-    return VARIATION_INSTRUCTION + _NOTE_PREFIX + prompt
+    return VARIATION_INSTRUCTION + _NOTE_PREFIX + note
 
 
 def kinds_for(provider: str) -> list[str]:

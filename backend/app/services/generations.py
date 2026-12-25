@@ -384,7 +384,7 @@ async def generate(
     user_id: str,
     brand_id,
     *,
-    prompt: str,
+    prompt: str | None,
     provider,
     platform_preset,
     logo_mode=LogoModeEnum.none,

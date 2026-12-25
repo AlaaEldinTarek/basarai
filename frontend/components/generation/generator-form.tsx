@@ -15,6 +15,7 @@ import { BasedOnLink } from '@/components/generation/based-on-link'
 import { Button } from '@/components/ui/button'
 import { Notice } from '@/components/ui/notice'
 import { apiRequest } from '@/lib/api'
+import { MAX_VARIATION_NOTE } from '@/lib/based-on'
 import { downloadImageFile } from '@/lib/download'
 import { PLATFORM_PRESETS } from '@/lib/presets'
 import { BuildOnActions } from '@/components/generation/build-on-actions'
@@ -117,14 +118,16 @@ export function GeneratorForm({ brandId, brandName, brandHasLogo, basedOn }: Gen
   const hasActiveKey =
     (provider === 'openai' && activeKeys.openaiActive) ||
     (provider === 'gemini' && activeKeys.geminiActive)
-  // A Variation's note is optional; every other prompt is required.
+  // A Variation's note is optional and shares the limit with its fixed
+  // instruction; every other prompt is required.
+  const promptMax = kind === 'variation' ? MAX_VARIATION_NOTE : 4000
   const promptMissing = kind === 'variation' ? trimmedLen > 0 && trimmedLen < 3 : trimmedLen < 3
   const generateDisabled =
     submitting ||
     based.status === 'loading' ||
     based.status === 'reuse-only' ||
     promptMissing ||
-    trimmedLen > 4000 ||
+    trimmedLen > promptMax ||
     !hasActiveKey
 
   const presetInfo = PLATFORM_PRESETS[preset]
@@ -221,6 +224,7 @@ export function GeneratorForm({ brandId, brandName, brandHasLogo, basedOn }: Gen
             value={prompt}
             onChange={setPrompt}
             disabled={submitting}
+            max={promptMax}
             {...(kind === 'edit'
               ? { label: 'Instruction', placeholder: 'Describe the change…' }
               : kind === 'variation'
