@@ -146,6 +146,16 @@ def close_orphaned_requests() -> int:
     return int(_rpc("close_orphaned_generation_requests", {}) or 0)
 
 
+def due_cleanup(limit: int = 100) -> list[dict]:
+    """Cleanup entries whose files are due for removal: new ones, and those removed once long enough ago."""
+    return _rpc("due_generation_cleanup", {"p_limit": limit}) or []
+
+
+def record_cleanup(generation_id) -> None:
+    """Record that a cleanup entry's files were removed; the second removal clears it."""
+    _rpc("record_generation_cleanup", {"p_generation_id": str(generation_id)})
+
+
 def purge_requests() -> int:
     return int(_rpc("purge_generation_requests", {}) or 0)
 

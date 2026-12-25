@@ -182,6 +182,20 @@ def _discard(paths: list[str]) -> None:
         logger.warning("discard of stored files failed count=%d error=%s", len(paths), type(exc).__name__)
 
 
+def _still_held(job: ClaimedGeneration) -> bool:
+    """Whether the Generation still exists and this worker still holds its lease."""
+    result = (
+        get_service_client()
+        .table("generations")
+        .select("status, lease_id")
+        .eq("id", job.id)
+        .maybe_single()
+        .execute()
+    )
+    row = None if result is None else result.data
+    return bool(row) and row["status"] == "processing" and str(row.get("lease_id")) == job.lease_id
+
+
 def _already_completed(job: ClaimedGeneration, image_path: str) -> bool:
     """Whether an earlier completion attempt committed even though its reply was lost."""
     result = (
@@ -380,10 +394,14 @@ class Worker:
                     clean_bytes = image_bytes
                     image_bytes = apply_watermark(image_bytes, logo)
 
-                # Never recreate files for a Brand that was deleted meanwhile.
+                # Never recreate files for a Brand or Generation deleted meanwhile.
                 if _load_brand(job.brand_id) is None:
                     _discard(stored)
                     _event("cancel", job.id, reason="brand_deleted", step="upload")
+                    return
+                if not _still_held(job):
+                    _discard(stored)
+                    _event("stale", job.id, step="upload")
                     return
                 generations_bucket().upload(
                     image_path, image_bytes, {"content-type": "image/png", "upsert": "true"}
@@ -395,6 +413,14 @@ class Worker:
                     stored.append(preview_path)
                 clean_path = None
                 if clean_bytes is not None:
+                    # Checked again right before the upload, since the
+                    # Generation or Brand may have been deleted meanwhile. An
+                    # upload already in flight can still land after the
+                    # sweep; the sweep's second removal catches it (00029).
+                    if _load_brand(job.brand_id) is None or not _still_held(job):
+                        _discard(stored)
+                        _event("stale", job.id, step="clean_upload")
+                        return
                     # Tracked before the upload: storage may keep the copy even
                     # when its reply is lost, and a stale result must remove it.
                     if clean_path_for(image_path) not in stored:
@@ -477,14 +503,14 @@ class Worker:
 
     def _remove_orphaned_files(self) -> None:
         bucket = generations_bucket()
-        client = get_service_client()
-        for row in client.table("generation_cleanup").select("*").limit(100).execute().data:
+        # Each entry's files are removed twice, the second time at least ten
+        # minutes after the first, so an upload that was in flight during the
+        # first removal is caught even if its worker never discards it (00029).
+        for row in generation_queue.due_cleanup():
             path = f"brands/{row['brand_id']}/generations/{row['generation_id']}.png"
             try:
                 bucket.remove([path, preview_path_for(path), clean_path_for(path)])
-                client.table("generation_cleanup").delete().eq(
-                    "generation_id", row["generation_id"]
-                ).execute()
+                generation_queue.record_cleanup(row["generation_id"])
             except Exception:
                 _event("cleanup_error", row["generation_id"])
         folders = [e["name"] for e in bucket.list("brands", {"limit": 1000}) if e.get("id") is None]

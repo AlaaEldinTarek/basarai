@@ -130,3 +130,67 @@ def test_generations_made_before_the_migration_keep_their_images_and_get_no_copy
             assert row[field] == old[field]
     assert not _generation(db, failed["id"])["clean_image_available"]
     assert not _generation(db, queued)["clean_image_available"]
+
+
+@pytest.mark.parametrize("logo_mode", ["none", "prompt"])
+def test_an_old_worker_s_unwatermarked_completion_stays_clean(db, logo_mode):
+    _clear_queue(db)
+    user, brand = _user_and_brand(db)
+    job = _finished_job(db, user, brand, logo_mode)
+
+    assert _complete(db, job)
+
+    assert _generation(db, job["id"])["clean_image_available"] is True
+
+
+def test_a_new_worker_s_explicit_reuse_only_completion_is_kept(db):
+    _clear_queue(db)
+    user, brand = _user_and_brand(db)
+    job = _finished_job(db, user, brand, "none")
+
+    assert _complete_with(db, job, None, False)
+
+    assert _generation(db, job["id"])["clean_image_available"] is False
+
+
+def _cleanup_entry(db, generation_id):
+    return db.execute(
+        "select files_removed_at from generation_cleanup where generation_id = %s", (generation_id,)
+    ).fetchone()
+
+
+def _due(db):
+    return [row[0] for row in db.execute("select generation_id from due_generation_cleanup(100)").fetchall()]
+
+
+def test_a_cleanup_entry_is_cleared_only_by_a_second_removal_after_the_wait(db):
+    _clear_queue(db)
+    user, brand = _user_and_brand(db)
+    job = _finished_job(db, user, brand, "watermark")
+    _complete_with(db, job, _clean_path(job), True)
+    db.execute("delete from generations where id = %s", (job["id"],))
+    assert _cleanup_entry(db, job["id"]) == (None,)
+    assert job["id"] in _due(db)
+
+    db.execute("select record_generation_cleanup(%s)", (job["id"],))
+    stamped = _cleanup_entry(db, job["id"])[0]
+    assert stamped is not None
+    assert job["id"] not in _due(db)
+
+    db.execute("select record_generation_cleanup(%s)", (job["id"],))
+    assert _cleanup_entry(db, job["id"]) == (stamped,)  # too soon: kept, stamp unchanged
+
+    db.execute(
+        "update generation_cleanup set files_removed_at = now() - interval '11 minutes' where generation_id = %s",
+        (job["id"],),
+    )
+    assert job["id"] in _due(db)
+    db.execute("select record_generation_cleanup(%s)", (job["id"],))
+    assert _cleanup_entry(db, job["id"]) is None
+
+
+def test_only_the_service_role_runs_the_cleanup_functions(db):
+    for function in ("due_generation_cleanup(integer)", "record_generation_cleanup(uuid)"):
+        for role in ("anon", "authenticated", "service_role"):
+            allowed = db.execute("select has_function_privilege(%s, %s, 'execute')", (role, function)).fetchone()[0]
+            assert allowed is (role == "service_role")

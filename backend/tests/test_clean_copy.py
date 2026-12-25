@@ -2,6 +2,7 @@
 # ruff: noqa: F811
 
 import io
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,7 +12,7 @@ from app.config import settings
 from app.core.auth import User, get_current_user
 from app.main import app
 from app.services import brands as brand_service
-from app.services import generation_requests
+from app.services import generation_requests, generation_worker
 from app.services import generations as generation_service
 from app.services.generation_worker import clean_path_for
 from tests.fake_supabase import FakeStorageError
@@ -129,18 +130,84 @@ async def test_deleting_the_brand_removes_its_clean_copies(db, provider, worker,
     assert db.bucket(PRIVATE) == {}
 
 
+def _age_cleanup(db):
+    """Move every stamped cleanup entry past the wait before its second removal."""
+    for entry in db.tables["generation_cleanup"]:
+        if entry["files_removed_at"] is not None:
+            entry["files_removed_at"] = (datetime.now(UTC) - timedelta(minutes=11)).isoformat()
+
+
 @pytest.mark.asyncio
 async def test_the_sweep_removes_clean_copies_left_by_deleted_generations(db, worker):
     generation_id = "20000000-0000-0000-0000-000000000001"
     leftover = f"brands/{BRAND_ID}/generations/{generation_id}"
     for suffix in (".png", ".preview.jpg", ".clean.png"):
         db.bucket(PRIVATE)[leftover + suffix] = b"x"
-    db.tables["generation_cleanup"] = [{"generation_id": generation_id, "brand_id": BRAND_ID}]
+    db.tables["generation_cleanup"] = [
+        {"generation_id": generation_id, "brand_id": BRAND_ID, "files_removed_at": None},
+    ]
 
     await worker.sweep()
 
     assert db.bucket(PRIVATE) == {}
+    assert db.tables["generation_cleanup"][0]["files_removed_at"] is not None
+    await worker.sweep()
+    assert len(db.tables["generation_cleanup"]) == 1  # kept until the wait has passed
+    _age_cleanup(db)
+    await worker.sweep()
     assert db.tables["generation_cleanup"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_after_upload", ["exits", "discard fails"])
+async def test_a_clean_copy_landing_after_the_sweep_is_removed_by_a_later_sweep(
+    db, provider, worker, logo, monkeypatch, worker_after_upload,
+):
+    generation_id = _enqueue("watermark")
+
+    def deleted_while_uploading(bucket, path):
+        if not path.endswith(".clean.png"):
+            return
+        # The upload is in flight: the Generation is deleted in its live Brand
+        # and the sweep runs before the late write commits.
+        generation_service.delete_generation(OWNER, BRAND_ID, generation_id)
+        worker._sweep()
+        assert _clean_objects(db) == set()
+        if worker_after_upload == "discard fails":
+            db.storage_remove_error = FakeStorageError("storage down")
+
+    db.before_upload.append(deleted_while_uploading)
+    discard = generation_worker._discard
+    if worker_after_upload == "exits":
+        monkeypatch.setattr(generation_worker, "_discard", lambda paths: None)
+
+    await worker.run_once()
+
+    assert _clean_objects(db) == {f"brands/{BRAND_ID}/generations/{generation_id}.clean.png"}
+    db.storage_remove_error = None
+    db.before_upload.clear()
+    monkeypatch.setattr(generation_worker, "_discard", discard)
+    _age_cleanup(db)
+    await worker.sweep()
+
+    assert db.bucket(PRIVATE) == {}
+    assert db.tables["generation_cleanup"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_generation_deleted_before_the_clean_upload_stores_no_copy(db, provider, worker, logo):
+    generation_id = _enqueue("watermark")
+
+    def deleted_after_the_original(bucket, path):
+        if path.endswith(".preview.jpg"):
+            generation_service.delete_generation(OWNER, BRAND_ID, generation_id)
+
+    db.before_upload.append(deleted_after_the_original)
+
+    await worker.run_once()
+
+    assert _clean_objects(db) == set()
+    assert db.bucket(PRIVATE) == {}
 
 
 @pytest.mark.asyncio

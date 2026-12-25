@@ -31,8 +31,12 @@ where status = 'succeeded'
   and image_path is not null
   and logo_mode in ('none', 'prompt');
 
--- complete_generation (00020) also records the clean image. The defaults keep
--- a call without them valid, and it records the Generation as reuse-only.
+-- complete_generation (00020) also records the clean image. A worker from
+-- before this migration omits both arguments. Its none and prompt Logo Mode
+-- images are unwatermarked originals, so they stay clean; its watermark and
+-- both images may be stamped, so they are reuse-only. A worker that passes
+-- p_clean_image_available is taken at its word, including an explicit false
+-- after a failed copy.
 drop function public.complete_generation(uuid, uuid, text, text, text);
 
 create function public.complete_generation(
@@ -42,7 +46,7 @@ create function public.complete_generation(
   p_preview_path text,
   p_provider_request_id text,
   p_clean_image_path text default null,
-  p_clean_image_available boolean default false
+  p_clean_image_available boolean default null
 )
 returns boolean
 language plpgsql
@@ -56,7 +60,8 @@ begin
       preview_path = p_preview_path,
       provider_request_id = p_provider_request_id,
       clean_image_path = p_clean_image_path,
-      clean_image_available = coalesce(p_clean_image_available, false) or p_clean_image_path is not null,
+      clean_image_available = p_clean_image_path is not null
+        or coalesce(p_clean_image_available, logo_mode in ('none', 'prompt')),
       completed_at = now(),
       lease_id = null,
       locked_until = null
@@ -76,3 +81,48 @@ revoke all on function public.complete_generation(uuid, uuid, text, text, text, 
   from public, anon, authenticated;
 grant execute on function public.complete_generation(uuid, uuid, text, text, text, text, boolean)
   to service_role;
+
+-- A clean copy can land after its Generation is deleted: the worker's upload
+-- may be in flight when the sweep removes the files. Removing the files
+-- once and dropping the cleanup entry would strand that late copy if the
+-- worker then exits or its own discard fails. So the sweep removes the
+-- files twice: the first removal stamps the entry, and a removal at least
+-- ten minutes later clears it. Ten minutes is far longer than one storage
+-- upload (the client times out after 30 seconds), and the worker checks
+-- that it still holds the job right before each upload.
+alter table public.generation_cleanup add column files_removed_at timestamptz;
+
+create function public.due_generation_cleanup(p_limit integer default 100)
+returns setof public.generation_cleanup
+language sql
+security definer
+set search_path = public
+as $$
+  select *
+  from generation_cleanup
+  where files_removed_at is null or files_removed_at <= now() - interval '10 minutes'
+  order by files_removed_at nulls first, generation_id
+  limit p_limit;
+$$;
+
+create function public.record_generation_cleanup(p_generation_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  delete from generation_cleanup
+  where generation_id = p_generation_id and files_removed_at <= now() - interval '10 minutes';
+  if not found then
+    update generation_cleanup
+    set files_removed_at = coalesce(files_removed_at, now())
+    where generation_id = p_generation_id;
+  end if;
+end;
+$$;
+
+revoke all on function public.due_generation_cleanup(integer) from public, anon, authenticated;
+grant execute on function public.due_generation_cleanup(integer) to service_role;
+revoke all on function public.record_generation_cleanup(uuid) from public, anon, authenticated;
+grant execute on function public.record_generation_cleanup(uuid) to service_role;
