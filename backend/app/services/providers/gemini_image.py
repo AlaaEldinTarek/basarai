@@ -1,4 +1,5 @@
 import base64
+import json
 import logging
 
 from google import genai
@@ -10,6 +11,40 @@ from app.services.providers.base import ProviderError, ProviderResult
 logger = logging.getLogger(__name__)
 
 
+# Gemini's inline-data limit covers the whole request: text, encoded images
+# and everything else in the body (ADR 0006).
+GEMINI_MAX_REQUEST_BYTES = 20_000_000
+_IMAGE_SIZE = "2K"
+_MODALITIES = ["Image"]
+_MIME_TYPE = "image/png"
+
+
+def gemini_edit_request_bytes(*, prompt: str, image_bytes: bytes, aspect_ratio: str) -> int:
+    """Size of the JSON body an edit sends: the image inline, base64-encoded, then the instruction.
+
+    The body is the one the SDK builds, serialised as it serialises it:
+    json.dumps defaults, so non-ASCII text goes as \\u escapes. A test pins
+    this to the bytes the SDK actually sends.
+    """
+    body = {
+        "contents": [{"parts": [
+            {"inlineData": {"data": base64.b64encode(image_bytes).decode("ascii"), "mime_type": _MIME_TYPE}},
+            {"text": prompt},
+        ], "role": "user"}],
+        "generationConfig": {
+            "responseModalities": _MODALITIES,
+            "imageConfig": {"aspectRatio": aspect_ratio, "imageSize": _IMAGE_SIZE},
+        },
+    }
+    return len(json.dumps(body))
+
+
+def gemini_edit_too_large(*, prompt: str, image_bytes: bytes, aspect_ratio: str) -> bool:
+    return gemini_edit_request_bytes(
+        prompt=prompt, image_bytes=image_bytes, aspect_ratio=aspect_ratio,
+    ) > GEMINI_MAX_REQUEST_BYTES
+
+
 def gemini_generate(
     *,
     api_key: str,
@@ -18,20 +53,39 @@ def gemini_generate(
     model: str,
 ) -> ProviderResult:
     logger.info("gemini_generate: model=%s aspect_ratio=%s", model, aspect_ratio)
+    return _generate(api_key, model, [prompt], aspect_ratio)
+
+
+def gemini_edit(
+    *,
+    api_key: str,
+    prompt: str,
+    image_bytes: bytes,
+    aspect_ratio: str,
+    model: str,
+) -> ProviderResult:
+    """Edit one source image: the image goes inline, followed by the instruction."""
+    logger.info("gemini_edit: model=%s aspect_ratio=%s", model, aspect_ratio)
+    image = genai_types.Part.from_bytes(data=image_bytes, mime_type=_MIME_TYPE)
+    return _generate(api_key, model, [image, prompt], aspect_ratio)
+
+
+def _generate(api_key: str, model: str, contents: list, aspect_ratio: str) -> ProviderResult:
     client = genai.Client(
         api_key=api_key,
+        # One attempt only: SDK retries stay off (ADR 0004).
         http_options=genai_types.HttpOptions(
             timeout=120000, retry_options=genai_types.HttpRetryOptions(attempts=1)
         ),
     )
     response = client.models.generate_content(
         model=model,
-        contents=[prompt],
+        contents=contents,
         config=genai_types.GenerateContentConfig(
-            response_modalities=["Image"],
+            response_modalities=_MODALITIES,
             image_config=genai_types.ImageConfig(
                 aspect_ratio=aspect_ratio,
-                image_size="2K",
+                image_size=_IMAGE_SIZE,
             ),
         ),
     )
