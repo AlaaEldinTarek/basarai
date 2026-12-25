@@ -89,8 +89,15 @@ def mark_dispatched(job: ClaimedGeneration, active_key: dict) -> bool:
     )
 
 
-def complete(job: ClaimedGeneration, *, image_path: str, preview_path: str | None, provider_request_id: str | None) -> bool:
-    """Succeed the job; False if the lease was lost or the Generation is gone."""
+def complete(
+    job: ClaimedGeneration, *, image_path: str, preview_path: str | None, provider_request_id: str | None,
+    clean_image_path: str | None = None, clean_image_available: bool = False,
+) -> bool:
+    """Succeed the job; False if the lease was lost or the Generation is gone.
+
+    clean_image_available says whether Variation and Edit may use the image:
+    the private clean copy when clean_image_path is set, else the original.
+    """
     return bool(
         _rpc(
             "complete_generation",
@@ -100,6 +107,8 @@ def complete(job: ClaimedGeneration, *, image_path: str, preview_path: str | Non
                 "p_image_path": image_path,
                 "p_preview_path": preview_path,
                 "p_provider_request_id": provider_request_id,
+                "p_clean_image_path": clean_image_path,
+                "p_clean_image_available": clean_image_available,
             },
         )
     )
@@ -135,6 +144,16 @@ def cancel_brand(brand_id) -> int:
 
 def close_orphaned_requests() -> int:
     return int(_rpc("close_orphaned_generation_requests", {}) or 0)
+
+
+def due_cleanup(limit: int = 100) -> list[dict]:
+    """Cleanup entries whose files are due for removal: new ones, and those removed once long enough ago."""
+    return _rpc("due_generation_cleanup", {"p_limit": limit}) or []
+
+
+def record_cleanup(generation_id) -> None:
+    """Record that a cleanup entry's files were removed; the second removal clears it."""
+    _rpc("record_generation_cleanup", {"p_generation_id": str(generation_id)})
 
 
 def purge_requests() -> int:

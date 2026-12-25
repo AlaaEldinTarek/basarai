@@ -65,6 +65,14 @@ def db_before_provider_rate_limit():
 
 
 @pytest.fixture
+def db_before_clean_copies():
+    import psycopg
+
+    with _migrated_database(before="00029") as url, psycopg.connect(url, autocommit=True) as conn:
+        yield conn
+
+
+@pytest.fixture
 def connect(database_url):
     """Open independent autocommit connections, closed after the test."""
     import psycopg

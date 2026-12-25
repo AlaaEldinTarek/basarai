@@ -612,7 +612,7 @@ def delete_generation(user_id: str, brand_id, generation_id) -> None:
     row = find_generation(brand_id, generation_id)
 
     image_path = row.get("image_path")
-    private_paths = [p for p in (image_path, row.get("preview_path")) if p]
+    private_paths = [p for p in (image_path, row.get("preview_path"), row.get("clean_image_path")) if p]
     # The public bucket may still hold an original that the private-storage
     # migration has not moved yet; remove it too so it never outlives the row.
     removals = [(settings.GENERATIONS_BUCKET, private_paths)]

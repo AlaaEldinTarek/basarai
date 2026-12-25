@@ -261,6 +261,14 @@ class _Query:
             return SimpleNamespace(data=[dict(existing)])
         if self._action == "delete":
             matched = self._matching()
+            if self._table in ("brands", "generations"):
+                # cleanup_deleted trigger (00025), also on the cascade from brands.
+                ids = {r["id"] for r in matched}
+                key = "id" if self._table == "generations" else "brand_id"
+                cleanup = self._store.tables.setdefault("generation_cleanup", [])
+                for g in self._store.tables.get("generations", []):
+                    if g.get(key) in ids and all(c["generation_id"] != g["id"] for c in cleanup):
+                        cleanup.append({"generation_id": g["id"], "brand_id": g["brand_id"], "files_removed_at": None})
             self._store.tables[self._table] = [r for r in rows if r not in matched]
             if self._table == "brands":
                 # ON DELETE CASCADE from brands, as in the migrations.
@@ -490,14 +498,20 @@ class FakeSupabase:
         if g is not None:
             g.update(changes, completed_at=_iso(_now()), lease_id=None, locked_until=None)
             self._finish_request(generation_id, state)
+            self._queue_failed_cleanup(g)
             return True
         if self._generation(generation_id) is None:
             self._finish_request(generation_id, "failed")
         return False
 
     def _rpc_complete_generation(
-        self, p_generation_id, p_lease_id, p_image_path, p_preview_path, p_provider_request_id
+        self, p_generation_id, p_lease_id, p_image_path, p_preview_path, p_provider_request_id,
+        p_clean_image_path=None, p_clean_image_available=None,
     ):
+        generation = self._generation(p_generation_id)
+        if p_clean_image_available is None:
+            # A worker from before 00029: only none and prompt images are known to be clean.
+            p_clean_image_available = bool(generation) and generation.get("logo_mode") in ("none", "prompt")
         return self._settle(
             p_generation_id,
             p_lease_id,
@@ -506,6 +520,8 @@ class FakeSupabase:
                 "image_path": p_image_path,
                 "preview_path": p_preview_path,
                 "provider_request_id": p_provider_request_id,
+                "clean_image_path": p_clean_image_path,
+                "clean_image_available": p_clean_image_path is not None or bool(p_clean_image_available),
             },
             "succeeded",
         )
@@ -540,8 +556,41 @@ class FakeSupabase:
                 continue
             g.update(completed_at=_iso(now), lease_id=None, locked_until=None)
             self._finish_request(g["id"], "failed")
+            self._queue_failed_cleanup(g)
             recovered.append({"generation_id": g["id"], "outcome": outcome})
         return recovered
+
+    def _queue_failed_cleanup(self, g):
+        """cleanup_failed trigger (00025): a dispatched Generation that failed may have left files."""
+        if g["status"] != "failed" or g.get("dispatched_at") is None:
+            return
+        cleanup = self.tables.setdefault("generation_cleanup", [])
+        if all(c["generation_id"] != g["id"] for c in cleanup):
+            cleanup.append({"generation_id": g["id"], "brand_id": g["brand_id"], "files_removed_at": None})
+
+    CLEANUP_SECOND_REMOVAL_AFTER = timedelta(minutes=10)
+
+    def _rpc_due_generation_cleanup(self, p_limit=100):
+        cutoff = _now() - self.CLEANUP_SECOND_REMOVAL_AFTER
+        due = [
+            c for c in self.tables.setdefault("generation_cleanup", [])
+            if c.get("files_removed_at") is None or _ts(c["files_removed_at"]) <= cutoff
+        ]
+        due.sort(key=lambda c: (c.get("files_removed_at") is not None, c.get("files_removed_at") or "", c["generation_id"]))
+        return [dict(c) for c in due[:p_limit]]
+
+    def _rpc_record_generation_cleanup(self, p_generation_id):
+        cleanup = self.tables.setdefault("generation_cleanup", [])
+        cutoff = _now() - self.CLEANUP_SECOND_REMOVAL_AFTER
+        for c in cleanup:
+            if c["generation_id"] != p_generation_id:
+                continue
+            if c.get("files_removed_at") is not None and _ts(c["files_removed_at"]) <= cutoff:
+                cleanup.remove(c)
+            elif c.get("files_removed_at") is None:
+                c["files_removed_at"] = _iso(_now())
+            return
+        return
 
     def _rpc_cancel_brand_generations(self, p_brand_id):
         gens = self.tables.setdefault("generations", [])

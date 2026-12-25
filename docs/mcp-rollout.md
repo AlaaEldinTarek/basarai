@@ -16,7 +16,7 @@ select count(*) as public_originals from storage.objects
 where bucket_id = 'brand-assets' and name like 'brands/%/generations/%';
 ```
 
-3. From the repository root with Supabase CLI 3.6, replace the placeholder with the intended project reference. Check the target banner and the pending files. A project at 00015 needs 00016 through 00028. A project already at 00025 needs 00026 through 00028, one at 00026 needs 00027 and 00028, and one at 00027 needs 00028. Stop if the history differs or includes a previously tested version of the queue migrations. Never mark migrations applied just to bypass a mismatch.
+3. From the repository root with Supabase CLI 3.6, replace the placeholder with the intended project reference. Check the target banner and the pending files. A project at 00015 needs 00016 through 00029. A project already at 00025 needs 00026 through 00029, one at 00026 needs 00027 through 00029, one at 00027 needs 00028 and 00029, and one at 00028 needs 00029. Stop if the history differs or includes a previously tested version of the queue migrations. Never mark migrations applied just to bypass a mismatch.
 
 ```powershell
 $projectRef = 'YOUR_PROJECT_REF'
@@ -24,7 +24,7 @@ supabase db push --remote=$projectRef --dry-run
 supabase db push --remote=$projectRef
 ```
 
-4. Verify the push. Expect history through 00028, a public logo bucket, a private Generation bucket and a non-null four-argument dispatch function.
+4. Verify the push. Expect history through 00029, a public logo bucket, a private Generation bucket and a non-null four-argument dispatch function.
 
 ```sql
 select max(version) from supabase_migrations.schema_migrations;
@@ -32,6 +32,7 @@ select id, public from storage.buckets where id in ('brand-assets', 'brand-gener
 select to_regprocedure('public.mark_generation_dispatched(uuid,uuid,uuid,uuid)');
 select to_regprocedure('public.reserve_generation_request(uuid,text,text,uuid,text,text,text,text,int,int,text,text,text,text,uuid,int,int,int,uuid,text,text)');
 select to_regprocedure('public.recorded_charge_confirmation_outcome(uuid,text,text,uuid)');
+select to_regprocedure('public.complete_generation(uuid,uuid,text,text,text,text,boolean)');
 ```
 
 5. If both original counts are zero, skip the image script. Otherwise verify that every public original has a matching Generation, and investigate any discrepancy. From `backend/` with the release dependencies and the same project's environment, run `python -m app.scripts.migrate_generations_to_private --copy-only`. Use `STORAGE_BUCKET=brand-assets` and `GENERATIONS_BUCKET=brand-generations`. Require zero missing and failed files.
@@ -87,3 +88,21 @@ The first count should be at least the second.
 00028 adds `based_on_generation_id` and `based_on_kind` to Generations and replaces the 18-argument `reserve_generation_request` with a 21-argument one. The new arguments are the Based-On Generation, its kind and an argument fingerprint. 00028 also adds `argument_fingerprints` (an array of prompt-free hashes) to `generation_requests`, `argument_fingerprint` to `charge_confirmations`, and the read-only `recorded_charge_confirmation_outcome` function. The reservation refuses a call with an unresolved prompt, provider, model, Platform Preset, size or Logo Mode. Roll out as for 00027: drain the old servers, apply 00028 and check that both `to_regprocedure` queries for 00028 in step 4 are not null, then start the matching backend and frontend together. A backend without this change cannot reserve against the migrated database.
 
 Existing Generations get null in both columns. Deleting a Generation sets its descendants' `based_on_generation_id` to null and keeps `based_on_kind`.
+
+## Clean copies (00029)
+
+00029 adds `clean_image_path` and `clean_image_available` to Generations and replaces the five-argument `complete_generation` with a seven-argument one whose two new arguments have defaults. It also adds the two-pass cleanup functions described below. Roll it out in this order:
+
+1. Apply 00029 (`supabase db push`, as in step 3) and check that the `complete_generation` query in step 4 is not null. Old workers can keep running meanwhile. Against the old schema the new worker's completions would fail, so the migration comes first.
+2. Stop every server still running the old worker code, and confirm that none is left. Each one runs the old sweep, which clears a cleanup entry after a single removal and never removes the clean copy. If it swept while a new worker's clean copy was uploading, nothing would be left to remove that copy. Old and new workers must therefore never run at the same time.
+3. Start the new servers. Unfinished Generations of the stopped servers are recovered when their leases expire.
+
+Between steps 1 and 2, old workers keep completing against the migrated database. They omit the new arguments, so the database goes by Logo Mode: `none` and `prompt` Generations have a clean image, and `watermark` and `both` Generations are reuse-only, because their only stored image may carry the watermark. The new worker always passes the arguments, so a failed copy stays reuse-only.
+
+- A new watermarked Generation keeps a private copy of its image from before the watermark at `brands/<brand>/generations/<id>.clean.png` in `brand-generations`. No API returns or signs it.
+- A Generation without a watermark has no copy: its stored original is the clean image.
+- If the copy cannot be stored, the Generation still succeeds, with `clean_image_available` false, and the provider is not called again.
+- The copy is removed when its Generation or Brand is deleted, and the worker sweep removes leftovers.
+- Once a worker has sent a completion, it never deletes the Generation's files until the outcome is settled: the completion committed, the Generation was deleted or failed (which queues cleanup), or the worker's lease-fenced failure won. While another worker holds the lease, the files stay; cleanup removes them if the Generation ends failed.
+- The sweep removes a deleted Generation's files twice: once when its `generation_cleanup` entry appears, which stamps `files_removed_at`, and again at least ten minutes later, which clears the entry. An upload that was in flight during the first removal is caught by the second, even if its worker exits or cannot discard it.
+- Generations made before 00029 keep their stored images and get no copy. Succeeded ones with Logo Mode `none` or `prompt` are marked as having a clean image. Those with `watermark` or `both` are not, because their stored original may carry the watermark.

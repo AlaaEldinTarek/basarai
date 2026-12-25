@@ -16,6 +16,7 @@ import logging
 import os
 import socket
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from datetime import UTC, datetime
@@ -149,6 +150,30 @@ async def _call_provider(run_blocking, plan: GenerationPlan, api_key: str, full_
         ) from exc
 
 
+def clean_path_for(image_path: str) -> str:
+    """Where a watermarked Generation's private clean copy lives, next to its original.
+
+    It is never returned or signed for users (ADR 0006).
+    """
+    stem = image_path.rsplit(".", 1)[0]
+    return f"{stem}.clean.png"
+
+
+def _store_clean_copy(job: ClaimedGeneration, image_path: str, clean_bytes: bytes) -> str | None:
+    """Store the image from before the watermark; None if that fails.
+
+    A failure never fails the Generation or calls the provider again: the
+    Generation succeeds and can only be reused (ADR 0004, ADR 0006).
+    """
+    clean_path = clean_path_for(image_path)
+    try:
+        generations_bucket().upload(clean_path, clean_bytes, {"content-type": "image/png", "upsert": "true"})
+    except Exception as exc:
+        _event("clean_copy_failed", job.id, error=type(exc).__name__)
+        return None
+    return clean_path
+
+
 def _discard(paths: list[str]) -> None:
     if not paths:
         return
@@ -158,8 +183,22 @@ def _discard(paths: list[str]) -> None:
         logger.warning("discard of stored files failed count=%d error=%s", len(paths), type(exc).__name__)
 
 
-def _already_completed(job: ClaimedGeneration, image_path: str) -> bool:
-    """Whether an earlier completion attempt committed even though its reply was lost."""
+def _still_held(job: ClaimedGeneration) -> bool:
+    """Whether the Generation still exists and this worker still holds its lease."""
+    result = (
+        get_service_client()
+        .table("generations")
+        .select("status, lease_id")
+        .eq("id", job.id)
+        .maybe_single()
+        .execute()
+    )
+    row = None if result is None else result.data
+    return bool(row) and row["status"] == "processing" and str(row.get("lease_id")) == job.lease_id
+
+
+def _outcome(job: ClaimedGeneration, image_path: str) -> str:
+    """"succeeded" if this result committed, "final" if the Generation ended without it, else "open"."""
     result = (
         get_service_client()
         .table("generations")
@@ -169,7 +208,11 @@ def _already_completed(job: ClaimedGeneration, image_path: str) -> bool:
         .execute()
     )
     row = None if result is None else result.data
-    return bool(row) and row["status"] == "succeeded" and row.get("image_path") == image_path
+    if not row:
+        return "final"
+    if row["status"] == "succeeded" and row.get("image_path") == image_path:
+        return "succeeded"
+    return "final" if row["status"] in ("succeeded", "failed") else "open"
 
 
 def _touch_key(key_id) -> None:
@@ -342,21 +385,43 @@ class Worker:
         """Post-process, store and complete. Only these local steps are retried."""
         image_path = f"brands/{job.brand_id}/generations/{job.id}.png"
         stored: list[str] = []
+        # Once a completion was sent it may still commit, even after its reply
+        # was lost or a retry returned false: its files are kept until the
+        # outcome is settled (see _settle_sent_completion).
+        completion_sent = False
+
+        def succeeded() -> None:
+            _event("complete", job.id, outcome="succeeded")
+            _touch_key(plan.active_key["id"])
+
+        def stale(step: str) -> None:
+            if completion_sent:
+                self._settle_sent_completion(job, image_path, stored, step, succeeded)
+                return
+            _discard(stored)
+            _event("stale", job.id, step=step)
+
         for attempt in range(LOCAL_STEP_ATTEMPTS):
             if attempt:
                 time.sleep(LOCAL_STEP_DELAYS[min(attempt, len(LOCAL_STEP_DELAYS)) - 1])
             try:
                 image_bytes = resize_to_preset(result.image_bytes, plan.width, plan.height)
+                # Without a watermark the stored original is the clean image.
+                clean_bytes = None
                 if plan.logo_mode in _LOGO_MODES_NEEDING_LOGO and plan.brand_has_logo:
                     logo = get_service_client().storage.from_(settings.STORAGE_BUCKET).download(
                         brand["logo_path"]
                     )
+                    clean_bytes = image_bytes
                     image_bytes = apply_watermark(image_bytes, logo)
 
-                # Never recreate files for a Brand that was deleted meanwhile.
+                # Never recreate files for a Brand or Generation deleted meanwhile.
                 if _load_brand(job.brand_id) is None:
                     _discard(stored)
                     _event("cancel", job.id, reason="brand_deleted", step="upload")
+                    return
+                if not _still_held(job):
+                    stale("upload")
                     return
                 generations_bucket().upload(
                     image_path, image_bytes, {"content-type": "image/png", "upsert": "true"}
@@ -366,27 +431,79 @@ class Worker:
                 preview_path = store_preview(job.id, image_path, image_bytes, record_path=False)
                 if preview_path and preview_path not in stored:
                     stored.append(preview_path)
+                clean_path = None
+                if clean_bytes is not None:
+                    # Checked again right before the upload, since the
+                    # Generation or Brand may have been deleted meanwhile. An
+                    # upload already in flight can still land after the
+                    # sweep; the sweep's second removal catches it (00029).
+                    if _load_brand(job.brand_id) is None or not _still_held(job):
+                        stale("clean_upload")
+                        return
+                    # Tracked before the upload: storage may keep the copy even
+                    # when its reply is lost, and a stale result must remove it.
+                    if clean_path_for(image_path) not in stored:
+                        stored.append(clean_path_for(image_path))
+                    clean_path = _store_clean_copy(job, image_path, clean_bytes)
 
+                completion_sent = True
                 if generation_queue.complete(
                     job,
                     image_path=image_path,
                     preview_path=preview_path,
                     provider_request_id=result.request_id,
-                ) or _already_completed(job, image_path):
-                    _event("complete", job.id, outcome="succeeded")
-                    _touch_key(plan.active_key["id"])
+                    clean_image_path=clean_path,
+                    clean_image_available=clean_bytes is None or clean_path is not None,
+                ):
+                    succeeded()
                     return
-                # The lease was lost or the Generation is gone: drop the result.
-                _discard(stored)
-                _event("stale", job.id, step="complete")
+                # The lease was lost, the Generation is gone, or an earlier
+                # attempt committed or is still committing.
+                stale("complete")
                 return
             except Exception as exc:
                 logger.warning(
                     "local step failed generation_id=%s attempt=%d error=%s",
                     job.id, attempt + 1, type(exc).__name__,
                 )
-        _discard(stored)
-        self._fail(job, "INTERNAL_ERROR", "Internal error")
+        if not completion_sent:
+            _discard(stored)
+            self._fail(job, "INTERNAL_ERROR", "Internal error")
+            return
+        try:
+            self._settle_sent_completion(job, image_path, stored, "complete", succeeded)
+        except Exception as exc:
+            logger.warning(
+                "completion outcome unknown generation_id=%s error=%s; files kept", job.id, type(exc).__name__,
+            )
+
+    def _settle_sent_completion(
+        self, job: ClaimedGeneration, image_path: str, stored: list[str], step: str,
+        succeeded: Callable[[], None],
+    ) -> None:
+        """Settle a sent completion before dropping anything it may reference.
+
+        The files are discarded only once the Generation is final without this
+        result (deleted or failed, which queue cleanup, 00025), or once this
+        worker's lease-fenced failure wins. That failure updates the same row,
+        so it waits for a completion still running there and loses if the
+        completion commits. If another lease holds the Generation, the files
+        are kept.
+        """
+        outcome = _outcome(job, image_path)
+        if outcome == "open":
+            if generation_queue.fail(job, "INTERNAL_ERROR", "Internal error"):
+                _discard(stored)
+                _event("complete", job.id, outcome="failed", code="INTERNAL_ERROR")
+                return
+            outcome = _outcome(job, image_path)
+        if outcome == "succeeded":
+            succeeded()
+        elif outcome == "final":
+            _discard(stored)
+            _event("stale", job.id, step=step)
+        else:
+            _event("stale", job.id, step=step, files="kept")
 
     def _fail(
         self, job: ClaimedGeneration, code: str, message: str, request_id: str | None = None,
@@ -441,14 +558,14 @@ class Worker:
 
     def _remove_orphaned_files(self) -> None:
         bucket = generations_bucket()
-        client = get_service_client()
-        for row in client.table("generation_cleanup").select("*").limit(100).execute().data:
+        # Each entry's files are removed twice, the second time at least ten
+        # minutes after the first, so an upload that was in flight during the
+        # first removal is caught even if its worker never discards it (00029).
+        for row in generation_queue.due_cleanup():
             path = f"brands/{row['brand_id']}/generations/{row['generation_id']}.png"
             try:
-                bucket.remove([path, preview_path_for(path)])
-                client.table("generation_cleanup").delete().eq(
-                    "generation_id", row["generation_id"]
-                ).execute()
+                bucket.remove([path, preview_path_for(path), clean_path_for(path)])
+                generation_queue.record_cleanup(row["generation_id"])
             except Exception:
                 _event("cleanup_error", row["generation_id"])
         folders = [e["name"] for e in bucket.list("brands", {"limit": 1000}) if e.get("id") is None]

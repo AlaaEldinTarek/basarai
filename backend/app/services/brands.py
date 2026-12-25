@@ -201,7 +201,7 @@ def delete_brand(user_id: str, brand_id, confirm_name: str) -> None:
 
     gen_result = (
         client.table("generations")
-        .select("image_path, preview_path")
+        .select("image_path, preview_path, clean_image_path")
         .eq("brand_id", str(brand_id))
         .not_.is_("image_path", "null")
         .execute()
@@ -210,7 +210,7 @@ def delete_brand(user_id: str, brand_id, confirm_name: str) -> None:
     for gen in gen_result.data or []:
         try:
             generations_bucket.remove(
-                [p for p in (gen["image_path"], gen.get("preview_path")) if p]
+                [p for p in (gen["image_path"], gen.get("preview_path"), gen.get("clean_image_path")) if p]
             )
             # A not-yet-migrated public copy (see migrate_generations_to_private).
             bucket.remove([gen["image_path"]])
