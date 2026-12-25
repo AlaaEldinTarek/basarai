@@ -498,6 +498,7 @@ class FakeSupabase:
         if g is not None:
             g.update(changes, completed_at=_iso(_now()), lease_id=None, locked_until=None)
             self._finish_request(generation_id, state)
+            self._queue_failed_cleanup(g)
             return True
         if self._generation(generation_id) is None:
             self._finish_request(generation_id, "failed")
@@ -555,8 +556,17 @@ class FakeSupabase:
                 continue
             g.update(completed_at=_iso(now), lease_id=None, locked_until=None)
             self._finish_request(g["id"], "failed")
+            self._queue_failed_cleanup(g)
             recovered.append({"generation_id": g["id"], "outcome": outcome})
         return recovered
+
+    def _queue_failed_cleanup(self, g):
+        """cleanup_failed trigger (00025): a dispatched Generation that failed may have left files."""
+        if g["status"] != "failed" or g.get("dispatched_at") is None:
+            return
+        cleanup = self.tables.setdefault("generation_cleanup", [])
+        if all(c["generation_id"] != g["id"] for c in cleanup):
+            cleanup.append({"generation_id": g["id"], "brand_id": g["brand_id"], "files_removed_at": None})
 
     CLEANUP_SECOND_REMOVAL_AFTER = timedelta(minutes=10)
 

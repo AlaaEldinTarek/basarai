@@ -223,15 +223,36 @@ async def test_the_sweep_removes_clean_copies_of_deleted_brands(db, worker):
     assert set(db.bucket(PRIVATE)) == {kept}
 
 
+def _lose_the_lease_at_completion(db, monkeypatch, generation_id):
+    """Another worker takes the lease just before this worker's completion arrives."""
+
+    def lease_taken(*_args, **_kwargs):
+        _row(db, generation_id)["lease_id"] = "30000000-0000-0000-0000-000000000099"
+        return False
+
+    monkeypatch.setattr(generation_queue, "complete", lease_taken)
+
+
+async def _recover_and_sweep(db, worker, generation_id):
+    """The other lease expires; recovery fails the dispatched Generation and the sweep runs."""
+    _row(db, generation_id)["locked_until"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    await worker.sweep()
+
+
 @pytest.mark.asyncio
-async def test_a_lost_lease_discards_the_clean_copy(db, provider, worker, logo, monkeypatch):
+async def test_a_lost_lease_keeps_the_files_until_the_generation_is_final(db, provider, worker, logo, monkeypatch):
     generation_id = _enqueue("watermark")
-    monkeypatch.setattr("app.services.generation_queue.complete", lambda *a, **k: False)
+    _lose_the_lease_at_completion(db, monkeypatch, generation_id)
 
     await worker.run_once()
 
-    assert _row(db, generation_id)["status"] == "processing"
-    assert _clean_objects(db) == set()
+    row = _row(db, generation_id)
+    assert row["status"] == "processing"
+    image_path = f"brands/{BRAND_ID}/generations/{generation_id}.png"
+    assert {image_path, preview_path_for(image_path), clean_path_for(image_path)} <= set(db.bucket(PRIVATE))
+    await _recover_and_sweep(db, worker, generation_id)
+    assert _row(db, generation_id)["status"] == "failed"
+    assert db.bucket(PRIVATE) == {}
 
 
 @pytest.mark.asyncio
@@ -256,7 +277,7 @@ async def test_no_api_returns_or_signs_the_clean_copy(db, provider, worker, logo
 
 
 @pytest.mark.asyncio
-async def test_a_clean_copy_whose_reply_was_lost_is_discarded_with_a_stale_result(
+async def test_a_clean_copy_whose_reply_was_lost_is_removed_once_its_generation_is_final(
     db, provider, worker, logo, monkeypatch,
 ):
     generation_id = _enqueue("watermark")
@@ -267,12 +288,15 @@ async def test_a_clean_copy_whose_reply_was_lost_is_discarded_with_a_stale_resul
             raise FakeStorageError("timed out")
 
     db.before_upload.append(stored_then_lost)
-    monkeypatch.setattr("app.services.generation_queue.complete", lambda *a, **k: False)
+    _lose_the_lease_at_completion(db, monkeypatch, generation_id)
 
     await worker.run_once()
 
     assert _row(db, generation_id)["status"] == "processing"
-    assert _clean_objects(db) == set()
+    assert len(_clean_objects(db)) == 1  # another lease holds the Generation
+    await _recover_and_sweep(db, worker, generation_id)
+    assert _row(db, generation_id)["status"] == "failed"
+    assert db.bucket(PRIVATE) == {}
 
 
 def _commit_then_lose_reply(monkeypatch):
@@ -312,7 +336,7 @@ async def test_files_are_kept_while_a_sent_completion_s_outcome_cannot_be_read(
     def unreadable(*_args):
         raise ConnectionError("database unreachable")
 
-    monkeypatch.setattr(generation_worker, "_already_completed", unreadable)
+    monkeypatch.setattr(generation_worker, "_outcome", unreadable)
     generation_id = _enqueue("watermark")
 
     await worker.run_once()
@@ -321,3 +345,47 @@ async def test_files_are_kept_while_a_sent_completion_s_outcome_cannot_be_read(
     assert row["status"] == "succeeded"
     assert _stored_files(db, row) <= set(db.bucket(PRIVATE))
     assert provider.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winner", ["completion", "failure"])
+async def test_a_completion_still_running_when_its_retry_returns_false_keeps_its_files_until_settled(
+    db, provider, worker, logo, monkeypatch, winner,
+):
+    commit = generation_queue.complete
+    fail = generation_queue.fail
+    pending = []
+
+    def first_times_out_while_running(*args, **kwargs):
+        if not pending:
+            pending.append((args, kwargs))  # still running in the database
+            raise TimeoutError("completion timed out")
+        return False  # the retry finds the row held by the first completion
+
+    def fail_waits_for_the_running_completion(*args, **kwargs):
+        # The fenced failure updates the same row, so it runs after the
+        # first completion settles.
+        if winner == "completion" and pending:
+            first_args, first_kwargs = pending.pop()
+            assert commit(*first_args, **first_kwargs)
+        return fail(*args, **kwargs)
+
+    monkeypatch.setattr(generation_queue, "complete", first_times_out_while_running)
+    monkeypatch.setattr(generation_queue, "fail", fail_waits_for_the_running_completion)
+    generation_id = _enqueue("watermark")
+
+    await worker.run_once()
+    if winner == "completion" and pending:
+        # Without settling first, the worker never sent the failure; the
+        # first completion commits now anyway.
+        first_args, first_kwargs = pending.pop()
+        assert commit(*first_args, **first_kwargs)
+
+    row = _row(db, generation_id)
+    assert provider.calls == 1
+    if winner == "completion":
+        assert row["status"] == "succeeded"
+        assert _stored_files(db, row) <= set(db.bucket(PRIVATE))
+    else:
+        assert row["status"] == "failed"
+        assert db.bucket(PRIVATE) == {}

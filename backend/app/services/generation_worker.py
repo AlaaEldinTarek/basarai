@@ -16,6 +16,7 @@ import logging
 import os
 import socket
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from datetime import UTC, datetime
@@ -196,8 +197,8 @@ def _still_held(job: ClaimedGeneration) -> bool:
     return bool(row) and row["status"] == "processing" and str(row.get("lease_id")) == job.lease_id
 
 
-def _already_completed(job: ClaimedGeneration, image_path: str) -> bool:
-    """Whether an earlier completion attempt committed even though its reply was lost."""
+def _outcome(job: ClaimedGeneration, image_path: str) -> str:
+    """"succeeded" if this result committed, "final" if the Generation ended without it, else "open"."""
     result = (
         get_service_client()
         .table("generations")
@@ -207,7 +208,11 @@ def _already_completed(job: ClaimedGeneration, image_path: str) -> bool:
         .execute()
     )
     row = None if result is None else result.data
-    return bool(row) and row["status"] == "succeeded" and row.get("image_path") == image_path
+    if not row:
+        return "final"
+    if row["status"] == "succeeded" and row.get("image_path") == image_path:
+        return "succeeded"
+    return "final" if row["status"] in ("succeeded", "failed") else "open"
 
 
 def _touch_key(key_id) -> None:
@@ -380,9 +385,9 @@ class Worker:
         """Post-process, store and complete. Only these local steps are retried."""
         image_path = f"brands/{job.brand_id}/generations/{job.id}.png"
         stored: list[str] = []
-        # Once a completion was sent, it may have committed even if its reply
-        # was lost: the files it references are kept until the database says
-        # otherwise.
+        # Once a completion was sent it may still commit, even after its reply
+        # was lost or a retry returned false: its files are kept until the
+        # outcome is settled (see _settle_sent_completion).
         completion_sent = False
 
         def succeeded() -> None:
@@ -390,9 +395,8 @@ class Worker:
             _touch_key(plan.active_key["id"])
 
         def stale(step: str) -> None:
-            """Drop the result, unless an earlier completion attempt already committed it."""
-            if completion_sent and _already_completed(job, image_path):
-                succeeded()
+            if completion_sent:
+                self._settle_sent_completion(job, image_path, stored, step, succeeded)
                 return
             _discard(stored)
             _event("stale", job.id, step=step)
@@ -450,26 +454,56 @@ class Worker:
                     provider_request_id=result.request_id,
                     clean_image_path=clean_path,
                     clean_image_available=clean_bytes is None or clean_path is not None,
-                ) or _already_completed(job, image_path):
+                ):
                     succeeded()
                     return
-                # The lease was lost or the Generation is gone: drop the result.
-                _discard(stored)
-                _event("stale", job.id, step="complete")
+                # The lease was lost, the Generation is gone, or an earlier
+                # attempt committed or is still committing.
+                stale("complete")
                 return
             except Exception as exc:
                 logger.warning(
                     "local step failed generation_id=%s attempt=%d error=%s",
                     job.id, attempt + 1, type(exc).__name__,
                 )
-        if completion_sent:
-            # The outcome could not be read. The fenced failure below does
-            # nothing if the completion committed; otherwise the failed
-            # Generation's cleanup entry removes the files (00025).
-            logger.warning("completion outcome unknown generation_id=%s; files kept", job.id)
-        else:
+        if not completion_sent:
             _discard(stored)
-        self._fail(job, "INTERNAL_ERROR", "Internal error")
+            self._fail(job, "INTERNAL_ERROR", "Internal error")
+            return
+        try:
+            self._settle_sent_completion(job, image_path, stored, "complete", succeeded)
+        except Exception as exc:
+            logger.warning(
+                "completion outcome unknown generation_id=%s error=%s; files kept", job.id, type(exc).__name__,
+            )
+
+    def _settle_sent_completion(
+        self, job: ClaimedGeneration, image_path: str, stored: list[str], step: str,
+        succeeded: Callable[[], None],
+    ) -> None:
+        """Settle a sent completion before dropping anything it may reference.
+
+        The files are discarded only once the Generation is final without this
+        result (deleted or failed, which queue cleanup, 00025), or once this
+        worker's lease-fenced failure wins. That failure updates the same row,
+        so it waits for a completion still running there and loses if the
+        completion commits. If another lease holds the Generation, the files
+        are kept.
+        """
+        outcome = _outcome(job, image_path)
+        if outcome == "open":
+            if generation_queue.fail(job, "INTERNAL_ERROR", "Internal error"):
+                _discard(stored)
+                _event("complete", job.id, outcome="failed", code="INTERNAL_ERROR")
+                return
+            outcome = _outcome(job, image_path)
+        if outcome == "succeeded":
+            succeeded()
+        elif outcome == "final":
+            _discard(stored)
+            _event("stale", job.id, step=step)
+        else:
+            _event("stale", job.id, step=step, files="kept")
 
     def _fail(
         self, job: ClaimedGeneration, code: str, message: str, request_id: str | None = None,

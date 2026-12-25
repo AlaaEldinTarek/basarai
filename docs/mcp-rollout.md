@@ -103,5 +103,6 @@ Between steps 1 and 2, old workers keep completing against the migrated database
 - A Generation without a watermark has no copy: its stored original is the clean image.
 - If the copy cannot be stored, the Generation still succeeds, with `clean_image_available` false, and the provider is not called again.
 - The copy is removed when its Generation or Brand is deleted, and the worker sweep removes leftovers.
+- Once a worker has sent a completion, it never deletes the Generation's files until the outcome is settled: the completion committed, the Generation was deleted or failed (which queues cleanup), or the worker's lease-fenced failure won. While another worker holds the lease, the files stay; cleanup removes them if the Generation ends failed.
 - The sweep removes a deleted Generation's files twice: once when its `generation_cleanup` entry appears, which stamps `files_removed_at`, and again at least ten minutes later, which clears the entry. An upload that was in flight during the first removal is caught by the second, even if its worker exits or cannot discard it.
 - Generations made before 00029 keep their stored images and get no copy. Succeeded ones with Logo Mode `none` or `prompt` are marked as having a clean image. Those with `watermark` or `both` are not, because their stored original may carry the watermark.
