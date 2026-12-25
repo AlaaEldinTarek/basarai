@@ -152,6 +152,33 @@ def test_the_openai_limit_is_checked_on_the_image_at_the_boundary():
     assert openai_image.openai_edit_too_large(bytes(limit))
 
 
+@pytest.mark.parametrize("prompt", ["Make it autumn", "اجعلها خريفية بألوان دافئة"], ids=["ascii", "arabic"])
+def test_the_gemini_count_is_the_body_the_sdk_sends(monkeypatch, prompt):
+    """The real SDK, with its HTTP transport faked: nothing leaves the machine."""
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        image = base64.b64encode(_png(8, 8)).decode()
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [
+            {"inlineData": {"mimeType": "image/png", "data": image}}]}}]})
+
+    real_client = gemini_image.genai.Client
+
+    def client(**kwargs):
+        transport = httpx.Client(transport=httpx.MockTransport(handler))
+        kwargs["http_options"] = kwargs["http_options"].model_copy(update={"httpx_client": transport})
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(gemini_image.genai, "Client", client)
+    image = _png(color="blue")
+
+    gemini_image.gemini_edit(api_key="test", prompt=prompt, image_bytes=image, aspect_ratio="4:5", model=GEMINI)
+
+    [body] = sent
+    assert gemini_image.gemini_edit_request_bytes(prompt=prompt, image_bytes=image, aspect_ratio="4:5") == len(body)
+
+
 def test_the_gemini_limit_covers_the_whole_request_at_the_boundary():
     image = _png()
     limit = gemini_image.GEMINI_MAX_REQUEST_BYTES
@@ -159,7 +186,8 @@ def test_the_gemini_limit_covers_the_whole_request_at_the_boundary():
     at_limit = "a" * (limit - base)
 
     assert base > len(base64.b64encode(image))  # the encoded image plus the rest of the body
-    assert gemini_image.gemini_edit_request_bytes(prompt="é", image_bytes=image, aspect_ratio="1:1") == base + 2
+    # Sent as the six characters é, not its two UTF-8 bytes.
+    assert gemini_image.gemini_edit_request_bytes(prompt="é", image_bytes=image, aspect_ratio="1:1") == base + 6
     assert not gemini_image.gemini_edit_too_large(prompt=at_limit, image_bytes=image, aspect_ratio="1:1")
     assert gemini_image.gemini_edit_too_large(prompt=at_limit + "a", image_bytes=image, aspect_ratio="1:1")
 
