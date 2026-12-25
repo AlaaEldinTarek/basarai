@@ -91,11 +91,17 @@ Existing Generations get null in both columns. Deleting a Generation sets its de
 
 ## Clean copies (00029)
 
-00029 adds `clean_image_path` and `clean_image_available` to Generations and replaces the five-argument `complete_generation` with a seven-argument one whose two new arguments have defaults. Apply 00029 **before deploying the new worker**, then check that the `complete_generation` query in step 4 is not null. Against the old schema the new worker's completions would fail. A worker still running the old code can keep completing against the migrated database, so old workers need not be drained first. It omits the new arguments, and the database then goes by Logo Mode: `none` and `prompt` Generations have a clean image, and `watermark` and `both` Generations are reuse-only, because their only stored image may carry the watermark. The new worker always passes the arguments, so a failed copy stays reuse-only.
+00029 adds `clean_image_path` and `clean_image_available` to Generations and replaces the five-argument `complete_generation` with a seven-argument one whose two new arguments have defaults. It also adds the two-pass cleanup functions described below. Roll it out in this order:
+
+1. Apply 00029 (`supabase db push`, as in step 3) and check that the `complete_generation` query in step 4 is not null. Old workers can keep running meanwhile. Against the old schema the new worker's completions would fail, so the migration comes first.
+2. Stop every server still running the old worker code, and confirm that none is left. Each one runs the old sweep, which clears a cleanup entry after a single removal and never removes the clean copy. If it swept while a new worker's clean copy was uploading, nothing would be left to remove that copy. Old and new workers must therefore never run at the same time.
+3. Start the new servers. Unfinished Generations of the stopped servers are recovered when their leases expire.
+
+Between steps 1 and 2, old workers keep completing against the migrated database. They omit the new arguments, so the database goes by Logo Mode: `none` and `prompt` Generations have a clean image, and `watermark` and `both` Generations are reuse-only, because their only stored image may carry the watermark. The new worker always passes the arguments, so a failed copy stays reuse-only.
 
 - A new watermarked Generation keeps a private copy of its image from before the watermark at `brands/<brand>/generations/<id>.clean.png` in `brand-generations`. No API returns or signs it.
 - A Generation without a watermark has no copy: its stored original is the clean image.
 - If the copy cannot be stored, the Generation still succeeds, with `clean_image_available` false, and the provider is not called again.
 - The copy is removed when its Generation or Brand is deleted, and the worker sweep removes leftovers.
-- The sweep removes a deleted Generation's files twice: once when its `generation_cleanup` entry appears, which stamps `files_removed_at`, and again at least ten minutes later, which clears the entry. An upload that was in flight during the first removal is caught by the second, even if its worker exits or cannot discard it. Until every worker runs the new code, an old worker's sweep can still clear an entry after a single removal.
+- The sweep removes a deleted Generation's files twice: once when its `generation_cleanup` entry appears, which stamps `files_removed_at`, and again at least ten minutes later, which clears the entry. An upload that was in flight during the first removal is caught by the second, even if its worker exits or cannot discard it.
 - Generations made before 00029 keep their stored images and get no copy. Succeeded ones with Logo Mode `none` or `prompt` are marked as having a clean image. Those with `watermark` or `both` are not, because their stored original may carry the watermark.

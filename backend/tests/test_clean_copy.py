@@ -12,9 +12,10 @@ from app.config import settings
 from app.core.auth import User, get_current_user
 from app.main import app
 from app.services import brands as brand_service
-from app.services import generation_requests, generation_worker
+from app.services import generation_queue, generation_requests, generation_worker
 from app.services import generations as generation_service
 from app.services.generation_worker import clean_path_for
+from app.services.preview import preview_path_for
 from tests.fake_supabase import FakeStorageError
 from tests.test_generation_worker import (  # noqa: F401
     BRAND_ID,
@@ -272,3 +273,51 @@ async def test_a_clean_copy_whose_reply_was_lost_is_discarded_with_a_stale_resul
 
     assert _row(db, generation_id)["status"] == "processing"
     assert _clean_objects(db) == set()
+
+
+def _commit_then_lose_reply(monkeypatch):
+    commit = generation_queue.complete
+
+    def lost_reply(*args, **kwargs):
+        assert commit(*args, **kwargs)
+        raise ConnectionError("reply lost after commit")
+
+    monkeypatch.setattr(generation_queue, "complete", lost_reply)
+
+
+def _stored_files(db, row):
+    return {row["image_path"], preview_path_for(row["image_path"]), row["clean_image_path"]}
+
+
+@pytest.mark.asyncio
+async def test_a_committed_completion_whose_reply_was_lost_keeps_its_files(db, provider, worker, logo, monkeypatch):
+    _commit_then_lose_reply(monkeypatch)
+    generation_id = _enqueue("watermark")
+
+    await worker.run_once()
+
+    row = _row(db, generation_id)
+    assert row["status"] == "succeeded"
+    assert row["clean_image_path"] == clean_path_for(row["image_path"])
+    assert _stored_files(db, row) <= set(db.bucket(PRIVATE))
+    assert provider.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_files_are_kept_while_a_sent_completion_s_outcome_cannot_be_read(
+    db, provider, worker, logo, monkeypatch,
+):
+    _commit_then_lose_reply(monkeypatch)
+
+    def unreadable(*_args):
+        raise ConnectionError("database unreachable")
+
+    monkeypatch.setattr(generation_worker, "_already_completed", unreadable)
+    generation_id = _enqueue("watermark")
+
+    await worker.run_once()
+
+    row = _row(db, generation_id)
+    assert row["status"] == "succeeded"
+    assert _stored_files(db, row) <= set(db.bucket(PRIVATE))
+    assert provider.calls == 1

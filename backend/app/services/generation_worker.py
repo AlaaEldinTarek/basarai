@@ -380,6 +380,23 @@ class Worker:
         """Post-process, store and complete. Only these local steps are retried."""
         image_path = f"brands/{job.brand_id}/generations/{job.id}.png"
         stored: list[str] = []
+        # Once a completion was sent, it may have committed even if its reply
+        # was lost: the files it references are kept until the database says
+        # otherwise.
+        completion_sent = False
+
+        def succeeded() -> None:
+            _event("complete", job.id, outcome="succeeded")
+            _touch_key(plan.active_key["id"])
+
+        def stale(step: str) -> None:
+            """Drop the result, unless an earlier completion attempt already committed it."""
+            if completion_sent and _already_completed(job, image_path):
+                succeeded()
+                return
+            _discard(stored)
+            _event("stale", job.id, step=step)
+
         for attempt in range(LOCAL_STEP_ATTEMPTS):
             if attempt:
                 time.sleep(LOCAL_STEP_DELAYS[min(attempt, len(LOCAL_STEP_DELAYS)) - 1])
@@ -400,8 +417,7 @@ class Worker:
                     _event("cancel", job.id, reason="brand_deleted", step="upload")
                     return
                 if not _still_held(job):
-                    _discard(stored)
-                    _event("stale", job.id, step="upload")
+                    stale("upload")
                     return
                 generations_bucket().upload(
                     image_path, image_bytes, {"content-type": "image/png", "upsert": "true"}
@@ -418,8 +434,7 @@ class Worker:
                     # upload already in flight can still land after the
                     # sweep; the sweep's second removal catches it (00029).
                     if _load_brand(job.brand_id) is None or not _still_held(job):
-                        _discard(stored)
-                        _event("stale", job.id, step="clean_upload")
+                        stale("clean_upload")
                         return
                     # Tracked before the upload: storage may keep the copy even
                     # when its reply is lost, and a stale result must remove it.
@@ -427,6 +442,7 @@ class Worker:
                         stored.append(clean_path_for(image_path))
                     clean_path = _store_clean_copy(job, image_path, clean_bytes)
 
+                completion_sent = True
                 if generation_queue.complete(
                     job,
                     image_path=image_path,
@@ -435,8 +451,7 @@ class Worker:
                     clean_image_path=clean_path,
                     clean_image_available=clean_bytes is None or clean_path is not None,
                 ) or _already_completed(job, image_path):
-                    _event("complete", job.id, outcome="succeeded")
-                    _touch_key(plan.active_key["id"])
+                    succeeded()
                     return
                 # The lease was lost or the Generation is gone: drop the result.
                 _discard(stored)
@@ -447,7 +462,13 @@ class Worker:
                     "local step failed generation_id=%s attempt=%d error=%s",
                     job.id, attempt + 1, type(exc).__name__,
                 )
-        _discard(stored)
+        if completion_sent:
+            # The outcome could not be read. The fenced failure below does
+            # nothing if the completion committed; otherwise the failed
+            # Generation's cleanup entry removes the files (00025).
+            logger.warning("completion outcome unknown generation_id=%s; files kept", job.id)
+        else:
+            _discard(stored)
         self._fail(job, "INTERNAL_ERROR", "Internal error")
 
     def _fail(
