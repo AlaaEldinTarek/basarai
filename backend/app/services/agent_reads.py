@@ -4,7 +4,7 @@ import base64
 import logging
 
 from app.models.generation import LogoModeEnum, ProviderEnum
-from app.services import agent_generations, brands, generations, kit
+from app.services import agent_generations, based_on, brands, generations, kit
 from app.services.errors import ValidationError
 from app.services.presets import PLATFORM_PRESETS, PRESET_TO_ASPECT_RATIO
 
@@ -34,7 +34,7 @@ def options(user, brand_id, connection):
             if e.code != "NO_ACTIVE_KEY":
                 raise
         else:
-            providers.append({"id": provider.value, "model": plan.model})
+            providers.append({"id": provider.value, "model": plan.model, "based_on_kinds": based_on.kinds_for(provider.value)})
     modes = []
     for mode in LogoModeEnum:
         reason = None
@@ -67,9 +67,14 @@ def options(user, brand_id, connection):
     }
 
 
+# MCP listings carry no prompt text at all, not even the web app's excerpt;
+# get_generation returns the full prompt for one Generation.
+_AGENT_HISTORY_EXCLUDE = {"items": {"__all__": {"preview_url", "prompt_excerpt"}}}
+
+
 def history(user, brand_id, include_preview, **filters):
     page = generations.list_history(user, brand_id, for_agent=True, **filters)
-    return page.model_dump(mode="json", exclude={"items": {"__all__": {"preview_url"}}})
+    return page.model_dump(mode="json", exclude=_AGENT_HISTORY_EXCLUDE)
 
 
 def detail(user, brand_id, generation_id, include_preview):

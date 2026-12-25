@@ -1,5 +1,7 @@
 # Implementation Plan: Image Generation
 
+> Historical MVP plan. Provider rate-limit and error-code behavior is superseded by [MCP rate limits](../../docs/mcp.md#rate-limits).
+
 **Branch**: `006-generation` | **Date**: 2026-04-11 | **Spec**: [spec.md](./spec.md)
 **Input**: Feature specification from `/specs/006-generation/spec.md`
 

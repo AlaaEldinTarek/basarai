@@ -5,6 +5,9 @@ the behaviours the real client has: ``maybe_single`` returns ``None`` when no
 row matches, writes return the affected rows, storage keeps bytes by path.
 """
 
+import hashlib
+import json
+import re
 import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -258,6 +261,14 @@ class _Query:
             return SimpleNamespace(data=[dict(existing)])
         if self._action == "delete":
             matched = self._matching()
+            if self._table in ("brands", "generations"):
+                # cleanup_deleted trigger (00025), also on the cascade from brands.
+                ids = {r["id"] for r in matched}
+                key = "id" if self._table == "generations" else "brand_id"
+                cleanup = self._store.tables.setdefault("generation_cleanup", [])
+                for g in self._store.tables.get("generations", []):
+                    if g.get(key) in ids and all(c["generation_id"] != g["id"] for c in cleanup):
+                        cleanup.append({"generation_id": g["id"], "brand_id": g["brand_id"], "files_removed_at": None})
             self._store.tables[self._table] = [r for r in rows if r not in matched]
             if self._table == "brands":
                 # ON DELETE CASCADE from brands, as in the migrations.
@@ -267,6 +278,17 @@ class _Query:
                         self._store.tables[child] = [
                             r for r in self._store.tables[child] if r.get("brand_id") not in gone
                         ]
+            if self._table == "generations":
+                # ON DELETE SET NULL on based_on_generation_id (00028); the kind stays.
+                gone = {r["id"] for r in matched}
+                for g in self._store.tables.get("generations", []):
+                    if g.get("based_on_generation_id") in gone:
+                        g["based_on_generation_id"] = None
+            if self._table == "brands":
+                # cancel_brand_charge_confirmations trigger in 00027.
+                for c in self._store.tables.get("charge_confirmations", []):
+                    if c["brand_id"] in gone and c["state"] in ("pending", "approved"):
+                        c.update(state="cancelled", decided_at=_iso(_now()), pending_request=None)
             return SimpleNamespace(data=[dict(r) for r in matched])
 
         matched = [dict(r) for r in self._matching()]
@@ -476,14 +498,20 @@ class FakeSupabase:
         if g is not None:
             g.update(changes, completed_at=_iso(_now()), lease_id=None, locked_until=None)
             self._finish_request(generation_id, state)
+            self._queue_failed_cleanup(g)
             return True
         if self._generation(generation_id) is None:
             self._finish_request(generation_id, "failed")
         return False
 
     def _rpc_complete_generation(
-        self, p_generation_id, p_lease_id, p_image_path, p_preview_path, p_provider_request_id
+        self, p_generation_id, p_lease_id, p_image_path, p_preview_path, p_provider_request_id,
+        p_clean_image_path=None, p_clean_image_available=None,
     ):
+        generation = self._generation(p_generation_id)
+        if p_clean_image_available is None:
+            # A worker from before 00029: only none and prompt images are known to be clean.
+            p_clean_image_available = bool(generation) and generation.get("logo_mode") in ("none", "prompt")
         return self._settle(
             p_generation_id,
             p_lease_id,
@@ -492,15 +520,17 @@ class FakeSupabase:
                 "image_path": p_image_path,
                 "preview_path": p_preview_path,
                 "provider_request_id": p_provider_request_id,
+                "clean_image_path": p_clean_image_path,
+                "clean_image_available": p_clean_image_path is not None or bool(p_clean_image_available),
             },
             "succeeded",
         )
 
-    def _rpc_fail_generation(self, p_generation_id, p_lease_id, p_error_code, p_error_message, p_provider_request_id=None):
+    def _rpc_fail_generation(self, p_generation_id, p_lease_id, p_error_code, p_error_message, p_provider_request_id=None, p_provider_rate_limited=False):
         return self._settle(
             p_generation_id,
             p_lease_id,
-            {"status": "failed", "provider_request_id": p_provider_request_id, "error_code": p_error_code, "error_message": (p_error_message or "")[:1000]},
+            {"status": "failed", "provider_request_id": p_provider_request_id, "error_code": p_error_code, "error_message": (p_error_message or "")[:1000], "provider_rate_limited": p_provider_rate_limited},
             "failed",
         )
 
@@ -526,8 +556,41 @@ class FakeSupabase:
                 continue
             g.update(completed_at=_iso(now), lease_id=None, locked_until=None)
             self._finish_request(g["id"], "failed")
+            self._queue_failed_cleanup(g)
             recovered.append({"generation_id": g["id"], "outcome": outcome})
         return recovered
+
+    def _queue_failed_cleanup(self, g):
+        """cleanup_failed trigger (00025): a dispatched Generation that failed may have left files."""
+        if g["status"] != "failed" or g.get("dispatched_at") is None:
+            return
+        cleanup = self.tables.setdefault("generation_cleanup", [])
+        if all(c["generation_id"] != g["id"] for c in cleanup):
+            cleanup.append({"generation_id": g["id"], "brand_id": g["brand_id"], "files_removed_at": None})
+
+    CLEANUP_SECOND_REMOVAL_AFTER = timedelta(minutes=10)
+
+    def _rpc_due_generation_cleanup(self, p_limit=100):
+        cutoff = _now() - self.CLEANUP_SECOND_REMOVAL_AFTER
+        due = [
+            c for c in self.tables.setdefault("generation_cleanup", [])
+            if c.get("files_removed_at") is None or _ts(c["files_removed_at"]) <= cutoff
+        ]
+        due.sort(key=lambda c: (c.get("files_removed_at") is not None, c.get("files_removed_at") or "", c["generation_id"]))
+        return [dict(c) for c in due[:p_limit]]
+
+    def _rpc_record_generation_cleanup(self, p_generation_id):
+        cleanup = self.tables.setdefault("generation_cleanup", [])
+        cutoff = _now() - self.CLEANUP_SECOND_REMOVAL_AFTER
+        for c in cleanup:
+            if c["generation_id"] != p_generation_id:
+                continue
+            if c.get("files_removed_at") is not None and _ts(c["files_removed_at"]) <= cutoff:
+                cleanup.remove(c)
+            elif c.get("files_removed_at") is None:
+                c["files_removed_at"] = _iso(_now())
+            return
+        return
 
     def _rpc_cancel_brand_generations(self, p_brand_id):
         gens = self.tables.setdefault("generations", [])
@@ -559,8 +622,185 @@ class FakeSupabase:
         requests[:] = keep
         return purged
 
+    # --- Charge Confirmation: mirrors supabase/migrations/00027_charge_confirmation.sql
+
+    @staticmethod
+    def duplicate_charge_fingerprint(prompt, provider, platform_preset, logo_mode):
+        normalized = re.sub(r"\s+", " ", prompt.strip())
+        canonical = json.dumps([normalized, provider, platform_preset, logo_mode], ensure_ascii=False)
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+    def record_uncertain_outcome(self, generation, user_id, recorded_at=None):
+        """What the 00027 trigger does when a Generation becomes an Uncertain Outcome."""
+        self.tables.setdefault("duplicate_charge_fingerprints", []).append({
+            "generation_id": generation["id"],
+            "user_id": user_id,
+            "brand_id": generation["brand_id"],
+            "fingerprint": self.duplicate_charge_fingerprint(
+                generation["prompt"], generation["provider"],
+                generation["platform_preset"], generation["logo_mode"],
+            ),
+            "recorded_at": _iso(recorded_at or _now()),
+        })
+
+    @staticmethod
+    def _confirmation_ended_at(c):
+        """charge_confirmation_ended_at in 00027."""
+        if c["state"] in ("pending", "approved"):
+            return _ts(c["expires_at"])
+        return _ts(c["consumed_at"] if c["state"] == "consumed" else c["decided_at"])
+
+    def _expire_confirmations(self, rows):
+        """expire_charge_confirmations in 00027: expired as of expires_at."""
+        for c in rows:
+            if c["state"] in ("pending", "approved") and _ts(c["expires_at"]) <= _now():
+                c.update(state="expired", decided_at=c["expires_at"], pending_request=None)
+
+    def _confirmation_gate(self, p):
+        """None to go ahead, or the outcome row that stops the reservation."""
+        def stop(outcome, confirmation):
+            return [{"outcome": outcome, "request_id": None, "generation_id": None,
+                     "state": None, "confirmation_id": confirmation["id"] if confirmation else None}]
+
+        # 00028: checked after recorded outcomes, before any approval is asked for or used.
+        based_on, based_on_missing = None, False
+        if p.get("p_based_on_generation_id"):
+            based_on = next(
+                (g for g in self.tables.get("generations", [])
+                 if g["id"] == p["p_based_on_generation_id"] and g["brand_id"] == p["p_brand_id"]
+                 and g["status"] in ("succeeded", "failed")),
+                None,
+            )
+            based_on_missing = based_on is None
+        # 00030: a Variation or Edit needs a succeeded source with a clean image.
+        source_image_unavailable = (
+            based_on is not None and p.get("p_based_on_kind") in ("variation", "edit")
+            and not (based_on["status"] == "succeeded" and based_on.get("clean_image_available"))
+        )
+
+        confirmations = self.tables.setdefault("charge_confirmations", [])
+        retention = _now() - timedelta(days=30)
+        confirmations[:] = [
+            c for c in confirmations
+            if not (c["user_id"] == p["p_user_id"] and c["idempotency_key"] == p["p_idempotency_key"]
+                    and self._confirmation_ended_at(c) < retention)
+        ]
+        confirmation = next(
+            (c for c in confirmations
+             if c["user_id"] == p["p_user_id"] and c["idempotency_key"] == p["p_idempotency_key"]),
+            None,
+        )
+        if confirmation is not None:
+            if (confirmation["request_fingerprint"] != p["p_fingerprint"]
+                    or confirmation["agent_connection_id"] != p.get("p_agent_connection_id")):
+                return stop("conflict", confirmation)
+            self._expire_confirmations([confirmation])
+            if confirmation["state"] == "declined":
+                return stop("confirmation_declined", confirmation)
+            if confirmation["state"] not in ("pending", "approved"):
+                return stop("confirmation_expired", confirmation)
+            if based_on_missing:
+                return stop("BASED_ON_NOT_FOUND", None)
+            if source_image_unavailable:
+                return stop("SOURCE_IMAGE_UNAVAILABLE", None)
+            if confirmation["state"] == "pending":
+                return stop("confirmation_required", confirmation)
+            confirmation.update(state="consumed", consumed_at=_iso(_now()))
+            return None
+        if based_on_missing:
+            return stop("BASED_ON_NOT_FOUND", None)
+        if source_image_unavailable:
+            return stop("SOURCE_IMAGE_UNAVAILABLE", None)
+        fingerprint = self.duplicate_charge_fingerprint(
+            p["p_prompt"], p["p_provider"], p["p_platform_preset"], p["p_logo_mode"]
+        )
+        cutoff = _now() - timedelta(days=30)
+        if based_on and based_on["status"] == "failed" and based_on.get("error_code") == "PROVIDER_OUTCOME_UNKNOWN":
+            match = {"generation_id": based_on["id"]}  # always, whatever the inputs (00028)
+        else:
+            match = next(
+                (f for f in self.tables.setdefault("duplicate_charge_fingerprints", [])
+                 if f["user_id"] == p["p_user_id"] and f["brand_id"] == p["p_brand_id"]
+                 and f["fingerprint"] == fingerprint and _ts(f["recorded_at"]) >= cutoff),
+                None,
+            )
+        if match is None:
+            return None
+        confirmation = {
+            "id": str(uuid4()),
+            "user_id": p["p_user_id"],
+            "agent_connection_id": p.get("p_agent_connection_id"),
+            "idempotency_key": p["p_idempotency_key"],
+            "request_fingerprint": p["p_fingerprint"],
+            "argument_fingerprint": p.get("p_argument_fingerprint"),
+            "brand_id": p["p_brand_id"],
+            "uncertain_generation_id": match["generation_id"],
+            "state": "pending",
+            "pending_request": {
+                "prompt": p["p_prompt"], "provider": p["p_provider"],
+                "platform_preset": p["p_platform_preset"], "logo_mode": p["p_logo_mode"],
+                "source": p["p_source"], "client_name": p.get("p_client_name"),
+                "based_on_generation_id": p.get("p_based_on_generation_id"),
+                "based_on_kind": p.get("p_based_on_kind"),
+            },
+            "created_at": _iso(_now()),
+            "expires_at": _iso(_now() + timedelta(hours=24)),
+            "decided_at": None,
+            "consumed_at": None,
+        }
+        confirmations.append(confirmation)
+        return stop("confirmation_required", confirmation)
+
+    def _rpc_recorded_charge_confirmation_outcome(self, p_user, p_key, p_fingerprint, p_agent_connection_id):
+        """recorded_charge_confirmation_outcome in 00028: read-only."""
+        c = next(
+            (c for c in self.tables.get("charge_confirmations", [])
+             if c["user_id"] == p_user and c["idempotency_key"] == p_key),
+            None,
+        )
+        if c is None or self._confirmation_ended_at(c) < _now() - timedelta(days=30):
+            return []
+        if (p_fingerprint not in (c["request_fingerprint"], c.get("argument_fingerprint"))
+                or c["agent_connection_id"] != p_agent_connection_id):
+            return [{"outcome": "conflict", "confirmation_id": c["id"]}]
+        if c["state"] == "declined":
+            return [{"outcome": "confirmation_declined", "confirmation_id": c["id"]}]
+        if c["state"] in ("expired", "cancelled") or (
+            c["state"] in ("pending", "approved") and _ts(c["expires_at"]) <= _now()
+        ):
+            return [{"outcome": "confirmation_expired", "confirmation_id": c["id"]}]
+        return []
+
+    def _rpc_decide_charge_confirmation(self, p_user, p_confirmation, p_approve):
+        confirmation = next(
+            (c for c in self.tables.setdefault("charge_confirmations", [])
+             if c["id"] == str(p_confirmation) and c["user_id"] == str(p_user)),
+            None,
+        )
+        if confirmation is not None:
+            self._expire_confirmations([confirmation])
+        if confirmation is None or confirmation["state"] == "cancelled":
+            return "not_found"
+        if confirmation["state"] != "pending":
+            return confirmation["state"]
+        state = "approved" if p_approve else "declined"
+        confirmation.update(state=state, decided_at=_iso(_now()), pending_request=None)
+        return state
+
+    def _rpc_purge_charge_confirmations(self):
+        now = _now()
+        cutoff = now - timedelta(days=30)
+        confirmations = self.tables.setdefault("charge_confirmations", [])
+        self._expire_confirmations(confirmations)
+        keep = [c for c in confirmations if self._confirmation_ended_at(c) >= cutoff]
+        purged = len(confirmations) - len(keep)
+        confirmations[:] = keep
+        fingerprints = self.tables.setdefault("duplicate_charge_fingerprints", [])
+        fingerprints[:] = [f for f in fingerprints if _ts(f["recorded_at"]) >= cutoff]
+        return purged
+
     def _reserve_generation_request(self, p):
-        """Mirrors supabase/migrations/00018_generation_requests.sql."""
+        """Mirrors reserve_generation_request in 00018, with the 00027 gate."""
         requests = self.tables.setdefault("generation_requests", [])
         cutoff = datetime.now(UTC) - timedelta(days=30)
         requests[:] = [
@@ -591,12 +831,30 @@ class FakeSupabase:
                     "state": existing["state"],
                 }
             ]
+        owned = any(b["id"] == p["p_brand_id"] and b.get("owner_user_id") == p["p_user_id"]
+                    for b in self.tables.get("brands", []))
+        if not owned:
+            return [{"outcome": "NOT_FOUND", "request_id": None, "generation_id": None,
+                     "state": None, "confirmation_id": None}]
+        stopped = self._confirmation_gate(p)
+        if stopped is not None:
+            return stopped
         generation_id = str(uuid4())
+        consumed = next(
+            (c for c in self.tables.get("charge_confirmations", [])
+             if c["user_id"] == p["p_user_id"] and c["idempotency_key"] == p["p_idempotency_key"]
+             and c["state"] == "consumed"),
+            None,
+        )
+        argument_fingerprints = [p.get("p_argument_fingerprint")]
+        if consumed is not None and consumed.get("argument_fingerprint") not in argument_fingerprints:
+            argument_fingerprints.append(consumed.get("argument_fingerprint"))
         request = {
             "id": str(uuid4()),
             "user_id": p["p_user_id"],
             "idempotency_key": p["p_idempotency_key"],
             "fingerprint": p["p_fingerprint"],
+            "argument_fingerprints": [f for f in argument_fingerprints if f is not None],
             "brand_id": p["p_brand_id"],
             "generation_id": generation_id,
             "state": "pending",
@@ -619,6 +877,8 @@ class FakeSupabase:
                 "source": p["p_source"],
                 "client_name": p.get("p_client_name"),
                 "client_version": p.get("p_client_version"),
+                "based_on_generation_id": p.get("p_based_on_generation_id"),
+                "based_on_kind": p.get("p_based_on_kind"),
                 "provider_request_id": None,
                 "image_path": None,
                 "error_code": None,

@@ -8,10 +8,12 @@ the class to their own status: REST uses ``status_code``; MCP can use ``code``.
 class ServiceError(Exception):
     status_code = 500
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, details: dict | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        # Extra machine-readable fields returned beside code and message.
+        self.details = details or {}
 
 
 class ValidationError(ServiceError):

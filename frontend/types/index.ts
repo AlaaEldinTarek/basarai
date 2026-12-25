@@ -124,11 +124,17 @@ export type PlatformPreset =
   | 'youtube_thumbnail'
   | 'youtube_banner'
 
+export type BasedOnKind = 'reuse' | 'variation' | 'edit'
+
 export interface GenerateRequest {
-  prompt: string
+  /** For an Edit, the instruction; for a Variation, an optional note. */
+  prompt?: string
   provider: Provider
   platform_preset: PlatformPreset
   logo_mode: LogoMode
+  /** The earlier Generation of the same Brand this one is made from (ADR 0006). */
+  based_on_generation_id?: string
+  kind?: BasedOnKind
 }
 
 export interface GenerationResponse {
@@ -147,6 +153,11 @@ export interface GenerationResponse {
   error_message: string | null
   created_at: string
   completed_at: string | null
+  /** Null once the Based-On Generation is deleted; the kind stays. */
+  based_on_generation_id: string | null
+  based_on_kind: BasedOnKind | null
+  /** Whether a Variation or Edit can be based on it; otherwise only Reuse. */
+  variation_and_edit_available: boolean
 }
 
 export type GenerationHistoryStatus = 'succeeded' | 'failed'
@@ -235,4 +246,20 @@ export type AgentConnection = {
   first_used_at: string
   last_used_at: string
   spending_approved: boolean
+}
+
+export type ChargeConfirmation = {
+  id: string
+  state: 'pending' | 'approved' | 'declined' | 'expired' | 'consumed'
+  brand_id: string
+  brand_name: string | null
+  from_agent: boolean
+  client_name: string | null
+  prompt: string | null
+  provider: string | null
+  platform_preset: string | null
+  logo_mode: string | null
+  created_at: string
+  expires_at: string
+  decided_at: string | null
 }

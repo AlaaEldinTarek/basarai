@@ -1,5 +1,7 @@
 # Data Model: Image Generation
 
+> Historical MVP data model. Provider rate-limit and error-code behavior is superseded by [MCP rate limits](../../docs/mcp.md#rate-limits).
+
 **Branch**: `006-generation` | **Date**: 2026-04-11
 
 ## Existing Table (no migration needed)

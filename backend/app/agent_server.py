@@ -3,6 +3,7 @@
 import json
 import logging
 from time import monotonic
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -34,12 +35,15 @@ PERMISSIONS = {
 }
 
 
-def failure(code, message, retryable=False, **extra):
+def failure(code, message, retryable=False, *, include_details=False, **extra):
     body = {"code": code, "message": message, "retryable": retryable, **extra}
+    content = [TextContent(type="text", text=message)]
+    if include_details:
+        content.append(TextContent(type="text", text=json.dumps(body, ensure_ascii=False)))
     return CallToolResult(
         isError=True,
         structuredContent=body,
-        content=[TextContent(type="text", text=message)],
+        content=content,
     )
 
 
@@ -83,10 +87,30 @@ async def execute_tool(ctx, name, handler, request_id, **kwargs):
         else:
             data = await run_in_threadpool(handler, conn["user_id"], **kwargs)
         body = jsonable_encoder(data)
+        provider_rate_limited = body.pop("provider_rate_limited", False)
         if body.get("error_code") == "PROVIDER_OUTCOME_UNKNOWN":
+            message = "Your provider may have charged you. Ask before starting a new paid attempt."
+            if provider_rate_limited and body.get("error_message"):
+                message = body["error_message"]
+            if name != "generate_image":
+                # A read: keep the authorized Generation (prompt, settings,
+                # lineage) so it can be reused, with the charge warning beside it.
+                body.update(
+                    warning_code="PROVIDER_OUTCOME_UNKNOWN",
+                    warning=message,
+                    requires_user_confirmation=True,
+                )
+                return CallToolResult(
+                    structuredContent=body,
+                    content=[
+                        TextContent(type="text", text=message),
+                        TextContent(type="text", text=json.dumps(body, ensure_ascii=False)),
+                    ],
+                )
             return failure(
                 "PROVIDER_OUTCOME_UNKNOWN",
-                "Your provider may have charged you. Ask before starting a new paid attempt.",
+                message,
+                include_details=provider_rate_limited,
                 requires_user_confirmation=True,
                 provider_request_id=body.get("provider_request_id"),
                 generation_id=body["id"],
@@ -96,8 +120,9 @@ async def execute_tool(ctx, name, handler, request_id, **kwargs):
             return failure(
                 body.get("error_code") or "GENERATION_FAILED",
                 body["error_message"]
-                if body.get("error_code") == "CANCELLED_BEFORE_DISPATCH"
+                if body.get("error_code") in {"CANCELLED_BEFORE_DISPATCH", "PROVIDER_RATE_LIMITED"}
                 else "Generation failed.",
+                include_details=body.get("error_code") == "PROVIDER_RATE_LIMITED",
                 idempotency_replay=body.get("idempotency_replay", False),
                 generation_id=body["id"],
             )
@@ -121,7 +146,14 @@ async def execute_tool(ctx, name, handler, request_id, **kwargs):
             e.code, e.message, True, retry_after_seconds=e.retry_after_seconds
         )
     except ServiceError as e:
-        return failure(e.code, e.message, e.status_code >= 500)
+        # A Charge Confirmation's link must reach agents that only read text.
+        return failure(
+            e.code,
+            e.message,
+            e.status_code >= 500 or e.code == "CONFIRMATION_REQUIRED",
+            include_details=bool(e.details),
+            **e.details,
+        )
     except InputError:
         return failure("VALIDATION_ERROR", "Invalid arguments")
     except Exception as exc:
@@ -210,13 +242,15 @@ def register(server):
             ctx: Context,
             brand_id: UUID,
             idempotency_key: str,
-            prompt: str,
-            provider: ProviderEnum,
-            platform_preset: PlatformPresetEnum,
-            logo_mode: LogoModeEnum = LogoModeEnum.none,
+            prompt: str | None = None,
+            provider: ProviderEnum | None = None,
+            platform_preset: PlatformPresetEnum | None = None,
+            logo_mode: LogoModeEnum | None = None,
             include_preview: bool = True,
+            based_on_generation_id: UUID | None = None,
+            kind: Literal["reuse", "variation", "edit"] | None = None,
         ) -> CallToolResult:
-            """May charge your OpenAI or Google account. Reuse the same key on retry. Keys persist for 30 days after completion. Ask before retrying an uncertain charge."""
+            """May charge your OpenAI or Google account. Reuse the same key on retry, with the same arguments. Keys persist for 30 days after completion. Ask before retrying an uncertain charge. On CONFIRMATION_REQUIRED, send the user the confirmation_url and retry with the same key after they approve. A new image needs prompt, provider and platform_preset (logo_mode defaults to none). To build on an earlier Generation of the same Brand, pass its id as based_on_generation_id with a kind (default "reuse"). Any of provider, platform_preset and logo_mode you omit are copied from it, and the ones you pass replace them. kind "reuse" also copies its prompt; reusing an uncertain charge always needs the user's confirmation. kind "variation" and "edit" send its image to the provider and need a succeeded Generation with variation_and_edit_available, or fail with SOURCE_IMAGE_UNAVAILABLE. An edit needs prompt: the instruction for changing the image. A variation uses a fixed instruction, and prompt is an optional note added to it."""
             return await invoke(
                 ctx,
                 "generate_image",
@@ -228,6 +262,8 @@ def register(server):
                 platform_preset=platform_preset,
                 logo_mode=logo_mode,
                 include_preview=include_preview,
+                based_on_generation_id=based_on_generation_id,
+                kind=kind,
             )
 
 

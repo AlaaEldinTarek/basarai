@@ -3,6 +3,7 @@
 import { useProfile } from '@/hooks/use-profile'
 import { ProfileForm } from '@/components/account/profile-form'
 import { ConnectedAgents } from '@/components/account/connected-agents'
+import { PendingConfirmations } from '@/components/account/pending-confirmations'
 
 export default function AccountPage() {
   const { profile, loading, error, mutate } = useProfile()
@@ -29,6 +30,7 @@ export default function AccountPage() {
     <div className="mx-auto max-w-[620px]">
       <h1 className="mb-6 text-[30px] font-semibold leading-[1.16] tracking-tight">Account</h1>
       <ProfileForm profile={profile} onUpdate={mutate} />
+      <PendingConfirmations />
       <ConnectedAgents />
     </div>
   )

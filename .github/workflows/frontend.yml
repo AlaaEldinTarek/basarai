@@ -2,12 +2,12 @@ name: Frontend
 
 on:
   pull_request:
-    branches: [master, mcp-integration]
+    branches: [master, mcp-integration, iterate-generations]
     paths:
       - "frontend/**"
       - ".github/workflows/frontend.yml"
   push:
-    branches: [master]
+    branches: [master, iterate-generations]
     paths:
       - "frontend/**"
       - ".github/workflows/frontend.yml"
@@ -49,6 +49,9 @@ jobs:
 
       - name: Type-check
         run: npx tsc --noEmit
+
+      - name: Test
+        run: npm test
 
       - name: Build
         run: npm run build

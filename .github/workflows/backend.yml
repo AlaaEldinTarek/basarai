@@ -2,13 +2,13 @@ name: Backend
 
 on:
   pull_request:
-    branches: [master, mcp-integration]
+    branches: [master, mcp-integration, iterate-generations]
     paths:
       - "backend/**"
       - "supabase/migrations/**"
       - ".github/workflows/backend.yml"
   push:
-    branches: [master]
+    branches: [master, iterate-generations]
     paths:
       - "backend/**"
       - "supabase/migrations/**"

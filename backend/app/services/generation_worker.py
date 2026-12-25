@@ -11,10 +11,12 @@ provider response bodies.
 """
 
 import asyncio
+import dataclasses
 import logging
 import os
 import socket
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from datetime import UTC, datetime
@@ -25,13 +27,14 @@ from app.config import settings
 from app.core.supabase import get_service_client
 from app.core.vault import read_secret
 from app.models.generation import LogoModeEnum, ProviderEnum
-from app.services import generation_queue
-from app.services.error_mapping import classify_provider_error
+from app.services import based_on, generation_queue
+from app.services.error_mapping import classify_dispatched_provider_error
 from app.services.errors import ValidationError
 from app.services.generation_queue import ClaimedGeneration
 from app.services.generations import (
     GenerationPlan,
     generations_bucket,
+    is_missing_object_error,
     store_preview,
     validate_generation_request,
 )
@@ -43,8 +46,16 @@ from app.services.prompt_composer import (
     compose_full_prompt,
 )
 from app.services.providers.base import ProviderError, ProviderResult
-from app.services.providers.gemini_image import gemini_generate
-from app.services.providers.openai_image import openai_generate
+from app.services.providers.gemini_image import (
+    gemini_edit,
+    gemini_edit_too_large,
+    gemini_generate,
+)
+from app.services.providers.openai_image import (
+    openai_edit,
+    openai_edit_too_large,
+    openai_generate,
+)
 from app.services.watermark import apply_watermark
 
 logger = logging.getLogger(__name__)
@@ -53,6 +64,9 @@ PROVIDER_TIMEOUT_SECONDS = 120.0
 LOCAL_STEP_ATTEMPTS = 3
 LOCAL_STEP_DELAYS = (0.5, 2.0)
 _LOGO_MODES_NEEDING_LOGO = (LogoModeEnum.watermark, LogoModeEnum.both)
+
+SOURCE_IMAGE_UNAVAILABLE = ("SOURCE_IMAGE_UNAVAILABLE", "The earlier image is no longer available.")
+REQUEST_TOO_LARGE = ("REQUEST_TOO_LARGE", "The image is too large to send to the provider.")
 
 
 def _event(name: str, job_id: str, **fields) -> None:
@@ -104,23 +118,28 @@ def _brand_kit_context(brand_id, brand_name: str) -> BrandContext | None:
     )
 
 
-async def _call_provider(run_blocking, plan: GenerationPlan, api_key: str, full_prompt: str, generation_id) -> ProviderResult:
-    """One provider call. Provider SDK retries are off, so this is the only attempt."""
+async def _call_provider(
+    run_blocking, plan: GenerationPlan, api_key: str, full_prompt: str, generation_id,
+    source_image: bytes | None = None,
+) -> ProviderResult:
+    """One provider call. Provider SDK retries are off, so this is the only attempt.
+
+    With a source image it is an edit of that image; otherwise a new image.
+    """
     try:
         if plan.provider is ProviderEnum.openai:
-            return await asyncio.wait_for(
-                openai_generate(
-                    api_key=api_key,
-                    prompt=full_prompt,
-                    width=plan.width,
-                    height=plan.height,
-                    model=plan.model,
-                ),
-                timeout=PROVIDER_TIMEOUT_SECONDS,
+            size = {"width": plan.width, "height": plan.height}
+            call = (
+                openai_generate(api_key=api_key, prompt=full_prompt, model=plan.model, **size)
+                if source_image is None
+                else openai_edit(api_key=api_key, prompt=full_prompt, image_bytes=source_image,
+                                 model=plan.model, **size)
             )
+            return await asyncio.wait_for(call, timeout=PROVIDER_TIMEOUT_SECONDS)
+        gemini = partial(gemini_generate) if source_image is None else partial(gemini_edit, image_bytes=source_image)
         return await asyncio.wait_for(
             run_blocking(
-                gemini_generate,
+                gemini,
                 api_key=api_key,
                 prompt=full_prompt,
                 aspect_ratio=plan.aspect_ratio,
@@ -128,22 +147,87 @@ async def _call_provider(run_blocking, plan: GenerationPlan, api_key: str, full_
             ),
             timeout=PROVIDER_TIMEOUT_SECONDS,
         )
-    except TimeoutError as exc:
-        raise ProviderError(
-            "TIMEOUT",
-            "The request took too long to complete. Please try again.",
-        ) from exc
-    except ProviderError:
-        raise
     except Exception as exc:
-        code, user_msg = classify_provider_error(exc)
+        code, user_msg, provider_rate_limited = classify_dispatched_provider_error(exc, plan.provider.value)
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
         logger.warning(
-            "provider error mapped to %s generation_id=%s provider=%s",
+            "provider error mapped to %s generation_id=%s provider=%s http_status=%s exception_type=%s",
             code, generation_id, plan.provider.value,
+            status if isinstance(status, int) else "unknown",
+            type(exc).__name__,
         )
-        headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
+        headers = getattr(response, "headers", {}) or {}
         request_id = headers.get("x-request-id") or getattr(exc, "request_id", None)
-        raise ProviderError(code, user_msg, request_id if isinstance(request_id, str) else None) from exc
+        raise ProviderError(
+            code,
+            user_msg,
+            request_id if isinstance(request_id, str) else None,
+            provider_rate_limited=provider_rate_limited,
+        ) from exc
+
+
+def clean_path_for(image_path: str) -> str:
+    """Where a watermarked Generation's private clean copy lives, next to its original.
+
+    It is never returned or signed for users (ADR 0006).
+    """
+    stem = image_path.rsplit(".", 1)[0]
+    return f"{stem}.clean.png"
+
+
+def _store_clean_copy(job: ClaimedGeneration, image_path: str, clean_bytes: bytes) -> str | None:
+    """Store the image from before the watermark; None if that fails.
+
+    A failure never fails the Generation or calls the provider again: the
+    Generation succeeds and can only be reused (ADR 0004, ADR 0006).
+    """
+    clean_path = clean_path_for(image_path)
+    try:
+        generations_bucket().upload(clean_path, clean_bytes, {"content-type": "image/png", "upsert": "true"})
+    except Exception as exc:
+        _event("clean_copy_failed", job.id, error=type(exc).__name__)
+        return None
+    return clean_path
+
+
+def _clean_source_image(brand_id: str, based_on_generation_id) -> bytes | None:
+    """The Based-On Generation's clean image, or None if it has none any more.
+
+    That is its private clean copy, or its original when no watermark was
+    applied. A watermarked original is never sent (ADR 0006). Storage
+    errors other than a missing object propagate as transient failures.
+    """
+    if based_on_generation_id is None:
+        return None
+    result = (
+        get_service_client()
+        .table("generations")
+        .select("status, image_path, clean_image_path, clean_image_available")
+        .eq("id", str(based_on_generation_id))
+        .eq("brand_id", str(brand_id))
+        .maybe_single()
+        .execute()
+    )
+    source = None if result is None else result.data
+    if not source or source["status"] != "succeeded" or not source.get("clean_image_available"):
+        return None
+    path = source.get("clean_image_path") or source.get("image_path")
+    if not path:
+        return None
+    try:
+        return generations_bucket().download(path)
+    except Exception as exc:
+        if is_missing_object_error(exc):
+            return None
+        raise
+
+
+def _edit_too_large(plan: GenerationPlan, full_prompt: str, source_image: bytes) -> bool:
+    """Whether the actual edit request exceeds the provider's documented limit."""
+    if plan.provider is ProviderEnum.openai:
+        return openai_edit_too_large(source_image)
+    return gemini_edit_too_large(prompt=full_prompt, image_bytes=source_image, aspect_ratio=plan.aspect_ratio)
 
 
 def _discard(paths: list[str]) -> None:
@@ -155,8 +239,22 @@ def _discard(paths: list[str]) -> None:
         logger.warning("discard of stored files failed count=%d error=%s", len(paths), type(exc).__name__)
 
 
-def _already_completed(job: ClaimedGeneration, image_path: str) -> bool:
-    """Whether an earlier completion attempt committed even though its reply was lost."""
+def _still_held(job: ClaimedGeneration) -> bool:
+    """Whether the Generation still exists and this worker still holds its lease."""
+    result = (
+        get_service_client()
+        .table("generations")
+        .select("status, lease_id")
+        .eq("id", job.id)
+        .maybe_single()
+        .execute()
+    )
+    row = None if result is None else result.data
+    return bool(row) and row["status"] == "processing" and str(row.get("lease_id")) == job.lease_id
+
+
+def _outcome(job: ClaimedGeneration, image_path: str) -> str:
+    """"succeeded" if this result committed, "final" if the Generation ended without it, else "open"."""
     result = (
         get_service_client()
         .table("generations")
@@ -166,7 +264,11 @@ def _already_completed(job: ClaimedGeneration, image_path: str) -> bool:
         .execute()
     )
     row = None if result is None else result.data
-    return bool(row) and row["status"] == "succeeded" and row.get("image_path") == image_path
+    if not row:
+        return "final"
+    if row["status"] == "succeeded" and row.get("image_path") == image_path:
+        return "succeeded"
+    return "final" if row["status"] in ("succeeded", "failed") else "open"
 
 
 def _touch_key(key_id) -> None:
@@ -257,16 +359,16 @@ class Worker:
             prepared = await self._blocking(self._prepare, job)
             if prepared is None:
                 return
-            brand, plan, api_key, full_prompt = prepared
+            brand, plan, api_key, full_prompt, source_image = prepared
             if not await self._blocking(self._dispatch, job, plan):
                 return
             try:
-                result = await _call_provider(self._blocking, plan, api_key, full_prompt, job.id)
+                result = await _call_provider(self._blocking, plan, api_key, full_prompt, job.id, source_image)
             except ProviderError as exc:
-                if exc.code in {"TIMEOUT", "NETWORK", "PROVIDER_SERVER_ERROR"}:
-                    await self._blocking(self._fail, job, "PROVIDER_OUTCOME_UNKNOWN", "You may have been charged. Confirm before trying again.", exc.request_id)
-                else:
-                    await self._blocking(self._fail, job, exc.code, exc.user_message, exc.request_id)
+                await self._blocking(
+                    self._fail, job, exc.code, exc.user_message, exc.request_id,
+                    provider_rate_limited=exc.provider_rate_limited,
+                )
                 return
             await self._blocking(self._finish, job, brand, plan, result)
         finally:
@@ -287,15 +389,12 @@ class Worker:
                 logo_mode=row["logo_mode"],
             )
         except ValidationError as exc:
-            if job.source in ("mcp", "api"):
-                cancelled = get_service_client().rpc("cancel_agent_claim", {
-                    "p_generation_id": job.id, "p_lease_id": job.lease_id, "p_reason": exc.code,
-                }).execute()
-                if cancelled.data:
-                    _event("cancel", job.id, reason=exc.code)
-            else:
-                self._fail(job, exc.code, exc.message)
+            self._cancel_before_dispatch(job, exc.code, exc.message)
             return
+        # Dispatch the model this Generation recorded when it was queued, not
+        # today's default, so a job queued before a model change keeps both
+        # its label and its size rules (ADR 0007).
+        plan = dataclasses.replace(plan, model=row["model"])
 
         try:
             full_prompt = compose_full_prompt(
@@ -311,6 +410,10 @@ class Worker:
                 brand_has_logo=plan.brand_has_logo,
             )
             api_key = read_secret(plan.active_key["vault_secret_id"])
+            image_based = row.get("based_on_kind") in based_on.IMAGE_BASED_KINDS
+            source_image = (
+                _clean_source_image(job.brand_id, row.get("based_on_generation_id")) if image_based else None
+            )
         except Exception:
             logger.warning("worker preparation failed generation_id=%s", job.id)
             if job.source in ("mcp", "api"):
@@ -318,7 +421,25 @@ class Worker:
             self._fail(job, "INTERNAL_ERROR", "Internal error")
             return
 
-        return brand, plan, api_key, full_prompt
+        if image_based:
+            if source_image is None:
+                self._cancel_before_dispatch(job, *SOURCE_IMAGE_UNAVAILABLE)
+                return
+            if _edit_too_large(plan, full_prompt, source_image):
+                self._cancel_before_dispatch(job, *REQUEST_TOO_LARGE)
+                return
+        return brand, plan, api_key, full_prompt, source_image
+
+    def _cancel_before_dispatch(self, job: ClaimedGeneration, code: str, message: str) -> None:
+        """End an undispatched job; an agent's Agent Allowance charge is refunded."""
+        if job.source in ("mcp", "api"):
+            cancelled = get_service_client().rpc("cancel_agent_claim", {
+                "p_generation_id": job.id, "p_lease_id": job.lease_id, "p_reason": code,
+            }).execute()
+            if cancelled.data:
+                _event("cancel", job.id, reason=code)
+        else:
+            self._fail(job, code, message)
 
     def _dispatch(self, job: ClaimedGeneration, plan: GenerationPlan) -> bool:
         if not generation_queue.mark_dispatched(job, plan.active_key):
@@ -335,21 +456,43 @@ class Worker:
         """Post-process, store and complete. Only these local steps are retried."""
         image_path = f"brands/{job.brand_id}/generations/{job.id}.png"
         stored: list[str] = []
+        # Once a completion was sent it may still commit, even after its reply
+        # was lost or a retry returned false: its files are kept until the
+        # outcome is settled (see _settle_sent_completion).
+        completion_sent = False
+
+        def succeeded() -> None:
+            _event("complete", job.id, outcome="succeeded")
+            _touch_key(plan.active_key["id"])
+
+        def stale(step: str) -> None:
+            if completion_sent:
+                self._settle_sent_completion(job, image_path, stored, step, succeeded)
+                return
+            _discard(stored)
+            _event("stale", job.id, step=step)
+
         for attempt in range(LOCAL_STEP_ATTEMPTS):
             if attempt:
                 time.sleep(LOCAL_STEP_DELAYS[min(attempt, len(LOCAL_STEP_DELAYS)) - 1])
             try:
                 image_bytes = resize_to_preset(result.image_bytes, plan.width, plan.height)
+                # Without a watermark the stored original is the clean image.
+                clean_bytes = None
                 if plan.logo_mode in _LOGO_MODES_NEEDING_LOGO and plan.brand_has_logo:
                     logo = get_service_client().storage.from_(settings.STORAGE_BUCKET).download(
                         brand["logo_path"]
                     )
+                    clean_bytes = image_bytes
                     image_bytes = apply_watermark(image_bytes, logo)
 
-                # Never recreate files for a Brand that was deleted meanwhile.
+                # Never recreate files for a Brand or Generation deleted meanwhile.
                 if _load_brand(job.brand_id) is None:
                     _discard(stored)
                     _event("cancel", job.id, reason="brand_deleted", step="upload")
+                    return
+                if not _still_held(job):
+                    stale("upload")
                     return
                 generations_bucket().upload(
                     image_path, image_bytes, {"content-type": "image/png", "upsert": "true"}
@@ -359,30 +502,85 @@ class Worker:
                 preview_path = store_preview(job.id, image_path, image_bytes, record_path=False)
                 if preview_path and preview_path not in stored:
                     stored.append(preview_path)
+                clean_path = None
+                if clean_bytes is not None:
+                    # Checked again right before the upload, since the
+                    # Generation or Brand may have been deleted meanwhile. An
+                    # upload already in flight can still land after the
+                    # sweep; the sweep's second removal catches it (00029).
+                    if _load_brand(job.brand_id) is None or not _still_held(job):
+                        stale("clean_upload")
+                        return
+                    # Tracked before the upload: storage may keep the copy even
+                    # when its reply is lost, and a stale result must remove it.
+                    if clean_path_for(image_path) not in stored:
+                        stored.append(clean_path_for(image_path))
+                    clean_path = _store_clean_copy(job, image_path, clean_bytes)
 
+                completion_sent = True
                 if generation_queue.complete(
                     job,
                     image_path=image_path,
                     preview_path=preview_path,
                     provider_request_id=result.request_id,
-                ) or _already_completed(job, image_path):
-                    _event("complete", job.id, outcome="succeeded")
-                    _touch_key(plan.active_key["id"])
+                    clean_image_path=clean_path,
+                    clean_image_available=clean_bytes is None or clean_path is not None,
+                ):
+                    succeeded()
                     return
-                # The lease was lost or the Generation is gone: drop the result.
-                _discard(stored)
-                _event("stale", job.id, step="complete")
+                # The lease was lost, the Generation is gone, or an earlier
+                # attempt committed or is still committing.
+                stale("complete")
                 return
             except Exception as exc:
                 logger.warning(
                     "local step failed generation_id=%s attempt=%d error=%s",
                     job.id, attempt + 1, type(exc).__name__,
                 )
-        _discard(stored)
-        self._fail(job, "INTERNAL_ERROR", "Internal error")
+        if not completion_sent:
+            _discard(stored)
+            self._fail(job, "INTERNAL_ERROR", "Internal error")
+            return
+        try:
+            self._settle_sent_completion(job, image_path, stored, "complete", succeeded)
+        except Exception as exc:
+            logger.warning(
+                "completion outcome unknown generation_id=%s error=%s; files kept", job.id, type(exc).__name__,
+            )
 
-    def _fail(self, job: ClaimedGeneration, code: str, message: str, request_id: str | None = None) -> None:
-        if generation_queue.fail(job, code, message, request_id):
+    def _settle_sent_completion(
+        self, job: ClaimedGeneration, image_path: str, stored: list[str], step: str,
+        succeeded: Callable[[], None],
+    ) -> None:
+        """Settle a sent completion before dropping anything it may reference.
+
+        The files are discarded only once the Generation is final without this
+        result (deleted or failed, which queue cleanup, 00025), or once this
+        worker's lease-fenced failure wins. That failure updates the same row,
+        so it waits for a completion still running there and loses if the
+        completion commits. If another lease holds the Generation, the files
+        are kept.
+        """
+        outcome = _outcome(job, image_path)
+        if outcome == "open":
+            if generation_queue.fail(job, "INTERNAL_ERROR", "Internal error"):
+                _discard(stored)
+                _event("complete", job.id, outcome="failed", code="INTERNAL_ERROR")
+                return
+            outcome = _outcome(job, image_path)
+        if outcome == "succeeded":
+            succeeded()
+        elif outcome == "final":
+            _discard(stored)
+            _event("stale", job.id, step=step)
+        else:
+            _event("stale", job.id, step=step, files="kept")
+
+    def _fail(
+        self, job: ClaimedGeneration, code: str, message: str, request_id: str | None = None,
+        *, provider_rate_limited: bool = False,
+    ) -> None:
+        if generation_queue.fail(job, code, message, request_id, provider_rate_limited=provider_rate_limited):
             _event("complete", job.id, outcome="failed", code=code)
         else:
             _event("stale", job.id, step="fail")
@@ -416,8 +614,12 @@ class Worker:
         try:
             closed = generation_queue.close_orphaned_requests()
             purged = generation_queue.purge_requests()
-            if closed or purged:
-                logger.info("sweep requests closed=%d purged=%d", closed, purged)
+            confirmations = generation_queue.purge_charge_confirmations()
+            if closed or purged or confirmations:
+                logger.info(
+                    "sweep requests closed=%d purged=%d confirmations_purged=%d",
+                    closed, purged, confirmations,
+                )
         except Exception:
             logger.error("sweep: generation request maintenance failed")
         try:
@@ -427,14 +629,14 @@ class Worker:
 
     def _remove_orphaned_files(self) -> None:
         bucket = generations_bucket()
-        client = get_service_client()
-        for row in client.table("generation_cleanup").select("*").limit(100).execute().data:
+        # Each entry's files are removed twice, the second time at least ten
+        # minutes after the first, so an upload that was in flight during the
+        # first removal is caught even if its worker never discards it (00029).
+        for row in generation_queue.due_cleanup():
             path = f"brands/{row['brand_id']}/generations/{row['generation_id']}.png"
             try:
-                bucket.remove([path, preview_path_for(path)])
-                client.table("generation_cleanup").delete().eq(
-                    "generation_id", row["generation_id"]
-                ).execute()
+                bucket.remove([path, preview_path_for(path), clean_path_for(path)])
+                generation_queue.record_cleanup(row["generation_id"])
             except Exception:
                 _event("cleanup_error", row["generation_id"])
         folders = [e["name"] for e in bucket.list("brands", {"limit": 1000}) if e.get("id") is None]

@@ -2,7 +2,7 @@ import { headers } from 'next/headers'
 import { notFound, redirect } from 'next/navigation'
 import { auth } from '@clerk/nextjs/server'
 import { GeneratorForm } from '@/components/generation/generator-form'
-import type { Brand } from '@/types'
+import type { BasedOnKind, Brand } from '@/types'
 
 async function getServerApiUrl(path: string) {
   const serverBase = process.env.NEXT_SERVER_API_URL || process.env.NEXT_PUBLIC_API_URL
@@ -52,16 +52,26 @@ async function loadBrand(brandId: string): Promise<Brand> {
 
 export default async function BrandGeneratorPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ brandId: string }>
+  searchParams: Promise<Partial<Record<BasedOnKind, string | string[]>>>
 }) {
   const { brandId } = await params
+  const query = await searchParams
   const brand = await loadBrand(brandId)
+  // ?reuse=, ?variation= or ?edit= names the Based-On Generation (ADR 0006).
+  const kind = BASED_ON_KINDS.find((k) => typeof query[k] === 'string')
+  const basedOn = kind ? { kind, generationId: query[kind] as string } : undefined
   return (
     <GeneratorForm
+      key={basedOn ? `${basedOn.kind}:${basedOn.generationId}` : 'new'}
       brandId={brandId}
       brandName={brand.name}
       brandHasLogo={Boolean(brand.logo_url)}
+      basedOn={basedOn}
     />
   )
 }
+
+const BASED_ON_KINDS: BasedOnKind[] = ['reuse', 'variation', 'edit']

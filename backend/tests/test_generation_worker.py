@@ -59,8 +59,9 @@ class Provider:
         self.during_call = None
         self.error = None
 
-    async def __call__(self, **_kwargs):
+    async def __call__(self, **kwargs):
         self.calls += 1
+        self.last_kwargs = kwargs
         if self.during_call is not None:
             self.during_call()
         if self.error is not None:
@@ -86,14 +87,14 @@ def worker(db):
         instance.close()
 
 
-def _enqueue(key="key-1", brand_id=BRAND_ID, source="web"):
+def _enqueue(key="key-1", brand_id=BRAND_ID, source="web", model="gpt-image-2"):
     fingerprint = generation_requests.fingerprint(
         brand_id=brand_id, prompt="A latte on a wooden table", provider="openai",
         platform_preset="instagram_post", logo_mode="none",
     )
     reservation = generation_requests.reserve(
         OWNER, key, fingerprint, brand_id=brand_id, prompt="A latte on a wooden table",
-        provider="openai", model="gpt-image-2", platform_preset="instagram_post",
+        provider="openai", model=model, platform_preset="instagram_post",
         width=1080, height=1080, logo_mode="none", source=source,
         client_name=None, client_version=None,
     )
@@ -129,6 +130,20 @@ async def test_a_queued_job_is_generated_stored_and_completed(db, provider, work
     assert _request_state(db, generation_id) == "succeeded"
     assert provider.calls == 1
     assert await worker.run_once() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["gpt-image-2", "gpt-image-2.6-flare"])
+async def test_the_recorded_model_is_dispatched_and_kept(db, provider, worker, model):
+    # A job queued before the switch to Flare still runs on, and stays
+    # labelled with, the model it recorded (ADR 0007).
+    generation_id = _enqueue(model=model)
+
+    assert await worker.run_once() is True
+
+    assert provider.last_kwargs["model"] == model
+    assert _row(db, generation_id)["model"] == model
+    assert _row(db, generation_id)["status"] == "succeeded"
 
 
 @pytest.mark.asyncio

@@ -22,18 +22,22 @@ async function waitForClerk(timeoutMs = 5000): Promise<void> {
 export class ApiError extends Error {
   code: string
   requestId?: string
+  // Extra fields the server sent beside code and message, such as a
+  // Charge Confirmation's confirmation_id.
+  details: Record<string, unknown>
 
-  constructor(message: string, code: string, requestId?: string) {
+  constructor(message: string, code: string, requestId?: string, details: Record<string, unknown> = {}) {
     super(message)
     this.name = 'ApiError'
     this.code = code
     this.requestId = requestId
+    this.details = details
   }
 }
 
 function parseErrorPayload(
   payload: unknown,
-): { code: string; message: string; requestId?: string } | null {
+): { code: string; message: string; requestId?: string; details?: Record<string, unknown> } | null {
   if (!payload || typeof payload !== 'object') {
     return null
   }
@@ -44,7 +48,11 @@ function parseErrorPayload(
   }
 
   if (errorPayload.error && typeof errorPayload.error.message === 'string') {
+    const details = Object.fromEntries(
+      Object.entries(errorPayload.error).filter(([key]) => !['code', 'message', 'request_id'].includes(key)),
+    )
     return {
+      details,
       code:
         typeof errorPayload.error.code === 'string'
           ? errorPayload.error.code
@@ -112,6 +120,7 @@ export async function apiRequest<T = unknown>(
     let message = response.statusText || 'API request failed'
     let code = 'UNKNOWN'
     let requestId: string | undefined
+    let details: Record<string, unknown> = {}
     const contentType = response.headers.get('content-type') || ''
     if (contentType.includes('application/json')) {
       try {
@@ -121,12 +130,13 @@ export async function apiRequest<T = unknown>(
           message = parsed.message
           code = parsed.code
           requestId = parsed.requestId
+          details = parsed.details ?? {}
         }
       } catch {
         // JSON parse failed, use default message
       }
     }
-    throw new ApiError(message, code, requestId)
+    throw new ApiError(message, code, requestId, details)
   }
 
   if (

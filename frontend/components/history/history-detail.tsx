@@ -11,6 +11,8 @@ import { DeleteGenerationDialog } from './delete-generation-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Notice } from '@/components/ui/notice'
+import { BasedOnLink } from '@/components/generation/based-on-link'
+import { BuildOnActions } from '@/components/generation/build-on-actions'
 
 interface HistoryDetailProps {
   detail: GenerationDetail
@@ -80,6 +82,8 @@ export function HistoryDetail({ detail, brandId, backSearch, onDelete, onDeleted
           <p className="mt-1 break-words text-[14px]">{detail.prompt}</p>
         </div>
 
+        <BasedOnLink brandId={brandId} generation={detail} />
+
         <div className="flex flex-wrap gap-2">
           <Badge variant="muted" className="normal-case tracking-normal">{detail.provider}</Badge>
           <Badge variant="muted" className="normal-case tracking-normal">{preset?.label ?? detail.platform_preset}</Badge>
@@ -112,6 +116,7 @@ export function HistoryDetail({ detail, brandId, backSearch, onDelete, onDeleted
           downloadFilename={detail.download_filename}
           disabled={imageUnavailable}
         />
+        <BuildOnActions brandId={brandId} generation={detail} />
         <Button
           type="button"
           variant="outline"

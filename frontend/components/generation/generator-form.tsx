@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import Link from 'next/link'
 import { Download, Loader2, Sparkles } from 'lucide-react'
 import { useActiveKeys } from '@/hooks/use-active-keys'
 import { useGenerate } from '@/hooks/use-generate'
@@ -10,18 +11,46 @@ import { PromptInput } from '@/components/generation/prompt-input'
 import { ProviderSelector } from '@/components/generation/provider-selector'
 import { CanvasStage } from '@/components/generation/canvas-stage'
 import { ErrorMessage } from '@/components/generation/error-message'
+import { BasedOnLink } from '@/components/generation/based-on-link'
 import { Button } from '@/components/ui/button'
+import { Notice } from '@/components/ui/notice'
+import { apiRequest } from '@/lib/api'
+import { MAX_VARIATION_NOTE } from '@/lib/based-on'
 import { downloadImageFile } from '@/lib/download'
 import { PLATFORM_PRESETS } from '@/lib/presets'
-import type { LogoMode, PlatformPreset, Provider } from '@/types'
+import { BuildOnActions } from '@/components/generation/build-on-actions'
+import type { BasedOnKind, GenerationDetail, LogoMode, PlatformPreset, Provider } from '@/types'
+
+/** A new Generation built on an earlier one of the same Brand (ADR 0006). */
+export interface BasedOn {
+  kind: BasedOnKind
+  generationId: string
+}
 
 interface GeneratorFormProps {
   brandId: string
   brandName: string
   brandHasLogo: boolean
+  /** Start from an earlier Generation: its inputs become editable defaults. */
+  basedOn?: BasedOn
 }
 
-export function GeneratorForm({ brandId, brandName, brandHasLogo }: GeneratorFormProps) {
+type SourceState =
+  | { status: 'none' }
+  | { status: 'loading' }
+  | { status: 'ready'; source: GenerationDetail }
+  | { status: 'reuse-only'; source: GenerationDetail }
+  | { status: 'unavailable' }
+
+const VERB: Record<BasedOnKind, string> = { reuse: 'reuse', variation: 'vary', edit: 'edit' }
+
+const NOTICE: Record<BasedOnKind, [string, string]> = {
+  reuse: ['Reusing', 'Change anything before you generate.'],
+  variation: ['Making a variation of', 'Its image is sent with a fixed instruction; add a note if you like.'],
+  edit: ['Editing', 'Its image is sent with your instruction.'],
+}
+
+export function GeneratorForm({ brandId, brandName, brandHasLogo, basedOn }: GeneratorFormProps) {
   const [prompt, setPrompt] = useState('')
   const [provider, setProvider] = useState<Provider>('openai')
   const [preset, setPreset] = useState<PlatformPreset>('instagram_post')
@@ -30,8 +59,41 @@ export function GeneratorForm({ brandId, brandName, brandHasLogo }: GeneratorFor
   const [downloading, setDownloading] = useState(false)
   const [downloadError, setDownloadError] = useState<string | null>(null)
 
+  const [based, setBased] = useState<SourceState>(basedOn ? { status: 'loading' } : { status: 'none' })
+  const kind = based.status === 'ready' ? basedOn?.kind : undefined
+  const sourceId = basedOn?.generationId
+  const sourceKind = basedOn?.kind
+
   const { activeKeys, loading: keysLoading } = useActiveKeys(brandId)
   const { state, generate, reset } = useGenerate(brandId)
+
+  // The earlier inputs become editable defaults; today's Brand Kit applies
+  // when the new Generation runs. Only a Reuse copies the prompt: a Variation
+  // or Edit sends the earlier image with its own instruction (ADR 0006).
+  useEffect(() => {
+    if (!sourceId || !sourceKind) return
+    let cancelled = false
+    apiRequest<GenerationDetail>(`/brands/${brandId}/generations/${sourceId}`)
+      .then((source) => {
+        if (cancelled) return
+        if (sourceKind !== 'reuse' && !source.variation_and_edit_available) {
+          setBased({ status: 'reuse-only', source })
+          return
+        }
+        if (sourceKind === 'reuse') setPrompt(source.prompt)
+        setProvider(source.provider)
+        setPreset(source.platform_preset)
+        setLogoMode(source.logo_mode)
+        setProviderInitialized(true)
+        setBased({ status: 'ready', source })
+      })
+      .catch(() => {
+        if (!cancelled) setBased({ status: 'unavailable' })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [brandId, sourceId, sourceKind])
 
   useEffect(() => {
     setProviderInitialized(false)
@@ -56,10 +118,16 @@ export function GeneratorForm({ brandId, brandName, brandHasLogo }: GeneratorFor
   const hasActiveKey =
     (provider === 'openai' && activeKeys.openaiActive) ||
     (provider === 'gemini' && activeKeys.geminiActive)
+  // A Variation's note is optional and shares the limit with its fixed
+  // instruction; every other prompt is required.
+  const promptMax = kind === 'variation' ? MAX_VARIATION_NOTE : 4000
+  const promptMissing = kind === 'variation' ? trimmedLen > 0 && trimmedLen < 3 : trimmedLen < 3
   const generateDisabled =
     submitting ||
-    trimmedLen < 3 ||
-    trimmedLen > 4000 ||
+    based.status === 'loading' ||
+    based.status === 'reuse-only' ||
+    promptMissing ||
+    trimmedLen > promptMax ||
     !hasActiveKey
 
   const presetInfo = PLATFORM_PRESETS[preset]
@@ -76,10 +144,13 @@ export function GeneratorForm({ brandId, brandName, brandHasLogo }: GeneratorFor
     if (generateDisabled) return
     setDownloadError(null)
     await generate({
-      prompt: prompt.trim(),
+      ...(trimmedLen > 0 ? { prompt: prompt.trim() } : {}),
       provider,
       platform_preset: preset,
       logo_mode: logoMode,
+      ...(based.status === 'ready' && kind
+        ? { based_on_generation_id: based.source.id, kind }
+        : {}),
     })
   }
 
@@ -113,8 +184,53 @@ export function GeneratorForm({ brandId, brandName, brandHasLogo }: GeneratorFor
             Describe the image. Basar paints it in <bdi>{brandName}</bdi>&apos;s voice.
           </p>
         </div>
+        {based.status === 'ready' && kind && (
+          <Notice className="shrink-0">
+            <span>
+              {NOTICE[kind][0]}{' '}
+              <Link href={`/${brandId}/history/${based.source.id}`}>a generation from{' '}
+                {new Date(based.source.created_at).toLocaleDateString()}
+              </Link>
+              . {NOTICE[kind][1]}
+            </span>{' '}
+            <button
+              type="button"
+              className="underline"
+              onClick={() => {
+                if (kind !== 'reuse') setPrompt('')
+                setBased({ status: 'none' })
+              }}
+              disabled={submitting}
+            >
+              Start fresh
+            </button>
+          </Notice>
+        )}
+        {based.status === 'reuse-only' && (
+          <Notice variant="danger" className="shrink-0">
+            <span>
+              That generation&apos;s image can&apos;t be sent again, so it can only be reused.
+            </span>{' '}
+            <Link href={`/${brandId}?reuse=${based.source.id}`}>Reuse it</Link>
+          </Notice>
+        )}
+        {based.status === 'unavailable' && sourceKind && (
+          <Notice variant="danger" className="shrink-0">
+            That generation is no longer available to {VERB[sourceKind]}.
+          </Notice>
+        )}
         <div className="shrink-0">
-          <PromptInput value={prompt} onChange={setPrompt} disabled={submitting} />
+          <PromptInput
+            value={prompt}
+            onChange={setPrompt}
+            disabled={submitting}
+            max={promptMax}
+            {...(kind === 'edit'
+              ? { label: 'Instruction', placeholder: 'Describe the change…' }
+              : kind === 'variation'
+                ? { label: 'Note (optional)', placeholder: 'Anything to steer the variation…' }
+                : {})}
+          />
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto pr-1">
           <PresetSelector value={preset} onChange={handlePresetChange} disabled={submitting} />
@@ -178,6 +294,12 @@ export function GeneratorForm({ brandId, brandName, brandHasLogo }: GeneratorFor
           </Button>
         </div>
         {downloadError && <p className="text-[12px] text-destructive">{downloadError}</p>}
+        {result?.based_on_kind && <BasedOnLink brandId={brandId} generation={result} />}
+        {result && (
+          <div className="flex flex-wrap gap-2">
+            <BuildOnActions brandId={brandId} generation={result} />
+          </div>
+        )}
       </div>
     </div>
   )
