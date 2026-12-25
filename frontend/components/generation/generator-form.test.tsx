@@ -141,7 +141,7 @@ describe('Reuse', () => {
 
   it('pre-fills the form and sends the Based-On Generation with the edited inputs', async () => {
     const bodies = mockReuse(Response.json(source))
-    render(<GeneratorForm brandId="brand" brandName="Test Brand" brandHasLogo={false} reuseGenerationId="g1" />)
+    render(<GeneratorForm brandId="brand" brandName="Test Brand" brandHasLogo={false} basedOn={{ kind: 'reuse', generationId: 'g1' }} />)
 
     const prompt = screen.getByPlaceholderText<HTMLTextAreaElement>('Describe the image…')
     await waitFor(() => expect(prompt.value).toBe('A cosy coffee shop at dawn'))
@@ -165,7 +165,7 @@ describe('Reuse', () => {
 
   it('sends no Based-On Generation after Start fresh', async () => {
     const bodies = mockReuse(Response.json(source))
-    render(<GeneratorForm brandId="brand" brandName="Test Brand" brandHasLogo={false} reuseGenerationId="g1" />)
+    render(<GeneratorForm brandId="brand" brandName="Test Brand" brandHasLogo={false} basedOn={{ kind: 'reuse', generationId: 'g1' }} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Start fresh' }))
     const generate = screen.getByRole<HTMLButtonElement>('button', { name: 'Generate' })
     await waitFor(() => expect(generate.disabled).toBe(false))
@@ -180,7 +180,88 @@ describe('Reuse', () => {
       { error: { code: 'GENERATION_NOT_FOUND', message: 'Generation not found', request_id: 't' } },
       { status: 404 },
     ))
-    render(<GeneratorForm brandId="brand" brandName="Test Brand" brandHasLogo={false} reuseGenerationId="g1" />)
+    render(<GeneratorForm brandId="brand" brandName="Test Brand" brandHasLogo={false} basedOn={{ kind: 'reuse', generationId: 'g1' }} />)
     expect(await screen.findByText('That generation is no longer available to reuse.')).toBeTruthy()
+  })
+})
+
+// Variation and Edit (ADR 0006): the earlier image is sent with an
+// instruction, so its prompt is not copied; its other inputs are.
+describe('Variation and Edit', () => {
+  const source = {
+    id: 'g1', prompt: 'A cosy coffee shop at dawn', provider: 'openai', model: 'gpt-image-2.6-flare',
+    platform_preset: 'instagram_story', width: 1080, height: 1920, logo_mode: 'none', status: 'succeeded',
+    provider_request_id: null, image_url: null, preview_url: null, download_filename: null, error_code: null,
+    error_message: null, created_at: '2026-12-01T10:00:00Z', completed_at: '2026-12-01T10:00:20Z',
+    based_on_generation_id: null, based_on_kind: null, variation_and_edit_available: true,
+  }
+
+  function mockSource(overrides: Record<string, unknown> = {}) {
+    const bodies: Record<string, unknown>[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/keys')) return Response.json([{ provider: 'openai', is_active: true }])
+      if (url.endsWith('/generations/g1')) return Response.json({ ...source, ...overrides })
+      if (!url.endsWith('/generate')) throw new Error('Unexpected request ' + url)
+      const body = JSON.parse(String(init?.body))
+      bodies.push(body)
+      return Response.json({
+        ...source, id: 'g2', prompt: body.prompt ?? 'Fixed instruction', based_on_generation_id: 'g1',
+        based_on_kind: body.kind,
+      })
+    }))
+    window.Clerk = { loaded: true, session: { getToken: async () => 'test-session' }, signOut: vi.fn() }
+    return bodies
+  }
+
+  function renderKind(kind: 'variation' | 'edit') {
+    render(<GeneratorForm brandId="brand" brandName="Test Brand" brandHasLogo={false} basedOn={{ kind, generationId: 'g1' }} />)
+  }
+
+  it('sends a Variation without a note, keeping the earlier inputs', async () => {
+    const bodies = mockSource()
+    renderKind('variation')
+
+    const note = await screen.findByLabelText<HTMLTextAreaElement>('Note (optional)')
+    expect(note.value).toBe('')
+    expect(screen.getByText(/Making a variation of/)).toBeTruthy()
+    const generate = screen.getByRole<HTMLButtonElement>('button', { name: 'Generate' })
+    await waitFor(() => expect(generate.disabled).toBe(false))
+    fireEvent.click(generate)
+
+    await waitFor(() => expect(bodies).toHaveLength(1))
+    expect(bodies[0]).toEqual({
+      provider: 'openai', platform_preset: 'instagram_story', logo_mode: 'none',
+      based_on_generation_id: 'g1', kind: 'variation',
+    })
+    expect((await screen.findByRole('link', { name: 'an earlier generation' })).getAttribute('href')).toBe(
+      '/brand/history/g1',
+    )
+  })
+
+  it('needs an instruction for an Edit and sends it', async () => {
+    const bodies = mockSource()
+    renderKind('edit')
+
+    const instruction = await screen.findByLabelText<HTMLTextAreaElement>('Instruction')
+    const generate = screen.getByRole<HTMLButtonElement>('button', { name: 'Generate' })
+    await waitFor(() => expect(screen.getByText(/Editing/)).toBeTruthy())
+    expect(generate.disabled).toBe(true)
+    fireEvent.change(instruction, { target: { value: 'Make it autumn' } })
+    await waitFor(() => expect(generate.disabled).toBe(false))
+    fireEvent.click(generate)
+
+    await waitFor(() => expect(bodies).toHaveLength(1))
+    expect(bodies[0]).toMatchObject({ prompt: 'Make it autumn', based_on_generation_id: 'g1', kind: 'edit' })
+  })
+
+  it('offers only Reuse when the earlier image cannot be sent', async () => {
+    const bodies = mockSource({ variation_and_edit_available: false })
+    renderKind('edit')
+
+    expect(await screen.findByText(/it can only be reused/)).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'Reuse it' }).getAttribute('href')).toBe('/brand?reuse=g1')
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Generate' }).disabled).toBe(true)
+    expect(bodies).toHaveLength(0)
   })
 })

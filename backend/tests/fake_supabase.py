@@ -672,6 +672,11 @@ class FakeSupabase:
                 None,
             )
             based_on_missing = based_on is None
+        # 00030: a Variation or Edit needs a succeeded source with a clean image.
+        source_image_unavailable = (
+            based_on is not None and p.get("p_based_on_kind") in ("variation", "edit")
+            and not (based_on["status"] == "succeeded" and based_on.get("clean_image_available"))
+        )
 
         confirmations = self.tables.setdefault("charge_confirmations", [])
         retention = _now() - timedelta(days=30)
@@ -696,12 +701,16 @@ class FakeSupabase:
                 return stop("confirmation_expired", confirmation)
             if based_on_missing:
                 return stop("BASED_ON_NOT_FOUND", None)
+            if source_image_unavailable:
+                return stop("SOURCE_IMAGE_UNAVAILABLE", None)
             if confirmation["state"] == "pending":
                 return stop("confirmation_required", confirmation)
             confirmation.update(state="consumed", consumed_at=_iso(_now()))
             return None
         if based_on_missing:
             return stop("BASED_ON_NOT_FOUND", None)
+        if source_image_unavailable:
+            return stop("SOURCE_IMAGE_UNAVAILABLE", None)
         fingerprint = self.duplicate_charge_fingerprint(
             p["p_prompt"], p["p_provider"], p["p_platform_preset"], p["p_logo_mode"]
         )

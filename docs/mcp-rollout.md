@@ -16,7 +16,7 @@ select count(*) as public_originals from storage.objects
 where bucket_id = 'brand-assets' and name like 'brands/%/generations/%';
 ```
 
-3. From the repository root with Supabase CLI 3.6, replace the placeholder with the intended project reference. Check the target banner and the pending files. A project at 00015 needs 00016 through 00029. A project already at 00025 needs 00026 through 00029, one at 00026 needs 00027 through 00029, one at 00027 needs 00028 and 00029, and one at 00028 needs 00029. Stop if the history differs or includes a previously tested version of the queue migrations. Never mark migrations applied just to bypass a mismatch.
+3. From the repository root with Supabase CLI 3.6, replace the placeholder with the intended project reference. Check the target banner and the pending files. A project at 00015 needs 00016 through 00030. A project already at 00025 needs 00026 through 00030, one at 00026 needs 00027 through 00030, one at 00027 needs 00028 through 00030, one at 00028 needs 00029 and 00030, and one at 00029 needs 00030. Stop if the history differs or includes a previously tested version of the queue migrations. Never mark migrations applied just to bypass a mismatch.
 
 ```powershell
 $projectRef = 'YOUR_PROJECT_REF'
@@ -24,7 +24,7 @@ supabase db push --remote=$projectRef --dry-run
 supabase db push --remote=$projectRef
 ```
 
-4. Verify the push. Expect history through 00029, a public logo bucket, a private Generation bucket and a non-null four-argument dispatch function.
+4. Verify the push. Expect history through 00030, a public logo bucket, a private Generation bucket and a non-null four-argument dispatch function.
 
 ```sql
 select max(version) from supabase_migrations.schema_migrations;
@@ -106,3 +106,13 @@ Between steps 1 and 2, old workers keep completing against the migrated database
 - Once a worker has sent a completion, it never deletes the Generation's files until the outcome is settled: the completion committed, the Generation was deleted or failed (which queues cleanup), or the worker's lease-fenced failure won. While another worker holds the lease, the files stay; cleanup removes them if the Generation ends failed.
 - The sweep removes a deleted Generation's files twice: once when its `generation_cleanup` entry appears, which stamps `files_removed_at`, and again at least ten minutes later, which clears the entry. An upload that was in flight during the first removal is caught by the second, even if its worker exits or cannot discard it.
 - Generations made before 00029 keep their stored images and get no copy. Succeeded ones with Logo Mode `none` or `prompt` are marked as having a clean image. Those with `watermark` or `both` are not, because their stored original may carry the watermark.
+
+## Variations and Edits (00030)
+
+00030 replaces `reserve_generation_request` with the same 21 arguments and grants. For a `variation` or `edit`, it also checks that the Based-On Generation succeeded and still has a clean image. Otherwise it returns `SOURCE_IMAGE_UNAVAILABLE`, creating no request or Charge Confirmation. Replays, conflicts and recorded declines or expiries still answer first, and a source from another Brand is still not found.
+
+1. Apply 00030 (`supabase db push`, as in step 3) once 00029's rollout is complete. Old servers never send `variation` or `edit`, so they can keep running.
+2. Start the matching backend and frontend. The web app shows Variation and Edit only where the API returns `variation_and_edit_available: true`, so an old backend just shows Reuse.
+
+Without 00030, a new backend still refuses an ineligible source before Dispatch. The worker cancels the job and refunds the Agent Allowance, but a request is recorded first. Apply 00030 before starting the new servers.
+

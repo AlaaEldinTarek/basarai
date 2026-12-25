@@ -8,7 +8,7 @@ const detail: GenerationDetail = {
   platform_preset: 'instagram_post', width: 1080, height: 1080, logo_mode: 'none', status: 'succeeded',
   provider_request_id: null, image_url: null, download_filename: null, error_code: null, error_message: null,
   created_at: '2026-12-01T10:00:00Z', completed_at: '2026-12-01T10:00:20Z',
-  based_on_generation_id: 'g1', based_on_kind: 'reuse',
+  based_on_generation_id: 'g1', based_on_kind: 'reuse', variation_and_edit_available: true,
 }
 
 function renderDetail(overrides: Partial<GenerationDetail> = {}) {
@@ -28,6 +28,19 @@ describe('HistoryDetail lineage', () => {
   it('offers Reuse, which opens the generator with this Generation', () => {
     renderDetail()
     expect(screen.getByRole('link', { name: 'Reuse' }).getAttribute('href')).toBe('/brand?reuse=g2')
+  })
+
+  it('offers Variation and Edit when its image can be sent', () => {
+    renderDetail()
+    expect(screen.getByRole('link', { name: 'Variation' }).getAttribute('href')).toBe('/brand?variation=g2')
+    expect(screen.getByRole('link', { name: 'Edit' }).getAttribute('href')).toBe('/brand?edit=g2')
+  })
+
+  it('offers only Reuse for a reuse-only Generation', () => {
+    renderDetail({ variation_and_edit_available: false })
+    expect(screen.getByRole('link', { name: 'Reuse' })).toBeTruthy()
+    expect(screen.queryByRole('link', { name: 'Variation' })).toBeNull()
+    expect(screen.queryByRole('link', { name: 'Edit' })).toBeNull()
   })
 
   it('links to the Based-On Generation', () => {

@@ -12,6 +12,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Notice } from '@/components/ui/notice'
 import { BasedOnLink } from '@/components/generation/based-on-link'
+import { BuildOnActions } from '@/components/generation/build-on-actions'
 
 interface HistoryDetailProps {
   detail: GenerationDetail
@@ -115,9 +116,7 @@ export function HistoryDetail({ detail, brandId, backSearch, onDelete, onDeleted
           downloadFilename={detail.download_filename}
           disabled={imageUnavailable}
         />
-        <Button asChild variant="outline">
-          <Link href={`/${brandId}?reuse=${detail.id}`}>Reuse</Link>
-        </Button>
+        <BuildOnActions brandId={brandId} generation={detail} />
         <Button
           type="button"
           variant="outline"
