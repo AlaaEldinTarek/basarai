@@ -127,13 +127,14 @@ export type PlatformPreset =
 export type BasedOnKind = 'reuse' | 'variation' | 'edit'
 
 export interface GenerateRequest {
-  prompt: string
+  /** For an Edit, the instruction; for a Variation, an optional note. */
+  prompt?: string
   provider: Provider
   platform_preset: PlatformPreset
   logo_mode: LogoMode
   /** The earlier Generation of the same Brand this one is made from (ADR 0006). */
   based_on_generation_id?: string
-  kind?: 'reuse'
+  kind?: BasedOnKind
 }
 
 export interface GenerationResponse {
@@ -155,6 +156,8 @@ export interface GenerationResponse {
   /** Null once the Based-On Generation is deleted; the kind stays. */
   based_on_generation_id: string | null
   based_on_kind: BasedOnKind | null
+  /** Whether a Variation or Edit can be based on it; otherwise only Reuse. */
+  variation_and_edit_available: boolean
 }
 
 export type GenerationHistoryStatus = 'succeeded' | 'failed'

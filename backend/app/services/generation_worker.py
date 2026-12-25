@@ -27,7 +27,7 @@ from app.config import settings
 from app.core.supabase import get_service_client
 from app.core.vault import read_secret
 from app.models.generation import LogoModeEnum, ProviderEnum
-from app.services import generation_queue
+from app.services import based_on, generation_queue
 from app.services.error_mapping import classify_dispatched_provider_error
 from app.services.errors import ValidationError
 from app.services.generation_queue import ClaimedGeneration
@@ -65,8 +65,6 @@ LOCAL_STEP_ATTEMPTS = 3
 LOCAL_STEP_DELAYS = (0.5, 2.0)
 _LOGO_MODES_NEEDING_LOGO = (LogoModeEnum.watermark, LogoModeEnum.both)
 
-# Variations and Edits send their Based-On Generation's clean image (ADR 0006).
-_IMAGE_BASED_KINDS = ("variation", "edit")
 SOURCE_IMAGE_UNAVAILABLE = ("SOURCE_IMAGE_UNAVAILABLE", "The earlier image is no longer available.")
 REQUEST_TOO_LARGE = ("REQUEST_TOO_LARGE", "The image is too large to send to the provider.")
 
@@ -412,7 +410,7 @@ class Worker:
                 brand_has_logo=plan.brand_has_logo,
             )
             api_key = read_secret(plan.active_key["vault_secret_id"])
-            image_based = row.get("based_on_kind") in _IMAGE_BASED_KINDS
+            image_based = row.get("based_on_kind") in based_on.IMAGE_BASED_KINDS
             source_image = (
                 _clean_source_image(job.brand_id, row.get("based_on_generation_id")) if image_based else None
             )

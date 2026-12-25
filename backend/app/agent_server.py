@@ -248,9 +248,9 @@ def register(server):
             logo_mode: LogoModeEnum | None = None,
             include_preview: bool = True,
             based_on_generation_id: UUID | None = None,
-            kind: Literal["reuse"] | None = None,
+            kind: Literal["reuse", "variation", "edit"] | None = None,
         ) -> CallToolResult:
-            """May charge your OpenAI or Google account. Reuse the same key on retry, with the same arguments. Keys persist for 30 days after completion. Ask before retrying an uncertain charge. On CONFIRMATION_REQUIRED, send the user the confirmation_url and retry with the same key after they approve. A new image needs prompt, provider and platform_preset (logo_mode defaults to none). To build on an earlier Generation of the same Brand, pass its id as based_on_generation_id with kind "reuse": any of prompt, provider, platform_preset and logo_mode you omit are copied from it, and the ones you pass replace them. Reusing an uncertain charge always needs the user's confirmation."""
+            """May charge your OpenAI or Google account. Reuse the same key on retry, with the same arguments. Keys persist for 30 days after completion. Ask before retrying an uncertain charge. On CONFIRMATION_REQUIRED, send the user the confirmation_url and retry with the same key after they approve. A new image needs prompt, provider and platform_preset (logo_mode defaults to none). To build on an earlier Generation of the same Brand, pass its id as based_on_generation_id with a kind (default "reuse"). Any of provider, platform_preset and logo_mode you omit are copied from it, and the ones you pass replace them. kind "reuse" also copies its prompt; reusing an uncertain charge always needs the user's confirmation. kind "variation" and "edit" send its image to the provider and need a succeeded Generation with variation_and_edit_available, or fail with SOURCE_IMAGE_UNAVAILABLE. An edit needs prompt: the instruction for changing the image. A variation uses a fixed instruction, and prompt is an optional note added to it."""
             return await invoke(
                 ctx,
                 "generate_image",

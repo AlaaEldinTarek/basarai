@@ -308,6 +308,7 @@ def test_generate_success_returns_succeeded_generation(api, db, provider_calls):
         "id", "prompt", "provider", "model", "platform_preset", "width", "height",
         "logo_mode", "status", "image_url", "download_filename", "error_code",
         "error_message", "created_at", "completed_at", "based_on_generation_id", "based_on_kind",
+        "variation_and_edit_available",
     }
     assert body["status"] == "succeeded"
     assert body["prompt"] == "A latte on a wooden table"
@@ -523,6 +524,7 @@ def test_detail_returns_full_generation(api):
         "completed_at": "2026-06-07T12:30:15Z",
         "based_on_generation_id": None,
         "based_on_kind": None,
+        "variation_and_edit_available": False,
     }
 
 

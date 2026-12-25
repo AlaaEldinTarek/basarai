@@ -30,6 +30,8 @@ CONFIRMATION_EXPIRED = "confirmation_expired"
 NOT_FOUND = "NOT_FOUND"
 # The Based-On Generation is not a final Generation of the same Brand (ADR 0006).
 BASED_ON_NOT_FOUND = "BASED_ON_NOT_FOUND"
+# A Variation's or Edit's Based-On Generation has no clean image (ADR 0006).
+SOURCE_IMAGE_UNAVAILABLE = "SOURCE_IMAGE_UNAVAILABLE"
 
 
 @dataclass(frozen=True)

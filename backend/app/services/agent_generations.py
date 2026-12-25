@@ -8,7 +8,7 @@ from starlette.concurrency import run_in_threadpool
 from app.config import settings
 from app.core.supabase import get_service_client
 from app.models.generation import GenerateRequest
-from app.services import brands, generation_queue, generations
+from app.services import based_on, brands, generation_queue, generations
 from app.services import generation_requests as requests
 from app.services.errors import (
     NotFoundError,
@@ -70,16 +70,21 @@ def requested_inputs(inputs: dict) -> dict:
         given = {k: v for k, v in inputs.items() if v is not None}
         return GenerateRequest(**given).model_dump(mode="json")
     prompt = inputs.get("prompt")
+    kind = inputs.get("kind") or "reuse"
+    if kind == "edit" and prompt is None:
+        raise ValidationError("VALIDATION_ERROR", "An Edit needs prompt: the instruction for changing the image.")
     return {
         "prompt": prompt.strip() if prompt is not None else None,
         **{field: _value(inputs.get(field)) for field in INHERITED[1:]},
         "based_on_generation_id": str(inputs["based_on_generation_id"]),
-        "kind": inputs.get("kind") or "reuse",
+        "kind": kind,
     }
 
 
 def effective_inputs(brand_id, requested: dict) -> GenerateRequest | None:
-    """The inputs to run: a Reuse's omitted ones come from its Based-On Generation.
+    """The inputs to run: omitted ones come from the Based-On Generation.
+
+    Only a Reuse copies its prompt; a Variation's or Edit's is its instruction.
 
     None when the Based-On Generation is not (or not yet) a final Generation
     of this Brand. Nothing may then be created or reserved.
@@ -92,10 +97,17 @@ def effective_inputs(brand_id, requested: dict) -> GenerateRequest | None:
         return None
     if source["status"] not in _FINAL:
         return None
+    kind = requested["kind"]
+    # A Variation or Edit sends the image with its own instruction, so only
+    # a Reuse copies the earlier prompt.
+    inherited = INHERITED if kind == "reuse" else INHERITED[1:]
+    copied = {field: source[field] if requested[field] is None else requested[field] for field in inherited}
+    if kind != "reuse":
+        copied["prompt"] = based_on.instruction(kind, requested["prompt"])
     return GenerateRequest(
-        **{field: source[field] if requested[field] is None else requested[field] for field in INHERITED},
+        **copied,
         based_on_generation_id=requested["based_on_generation_id"],
-        kind=requested["kind"],
+        kind=kind,
     )
 
 
@@ -201,6 +213,8 @@ def reserve(conn, brand_id, key, inputs):
         raise brand_not_found()
     if outcome == requests.BASED_ON_NOT_FOUND:
         raise _not_found()
+    if outcome == requests.SOURCE_IMAGE_UNAVAILABLE:
+        raise based_on.source_image_unavailable()
     if outcome == "conflict":
         raise ValidationError(
             "IDEMPOTENCY_CONFLICT", "Key already used with different inputs."

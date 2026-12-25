@@ -8,28 +8,39 @@ interface PromptInputProps {
   value: string
   onChange: (value: string) => void
   disabled?: boolean
+  label?: string
+  placeholder?: string
+  /** The longest text the server accepts. */
+  max?: number
 }
 
 const MIN = 3
-const MAX = 4000
 
-export function PromptInput({ value, onChange, disabled }: PromptInputProps) {
+export function PromptInput({
+  value,
+  onChange,
+  disabled,
+  label = 'Prompt',
+  placeholder = 'Describe the image…',
+  max = 4000,
+}: PromptInputProps) {
   const length = value.length
   const trimmed = value.trim().length
   const tooShort = trimmed > 0 && trimmed < MIN
-  const tooLong = trimmed > MAX
+  const tooLong = trimmed > max
 
   return (
     <div className="flex flex-col gap-2">
-      <Eyebrow>Prompt</Eyebrow>
+      <Eyebrow>{label}</Eyebrow>
       <div className="relative">
         <Textarea
           value={value}
           onChange={(e) => onChange(e.target.value)}
           disabled={disabled}
-          placeholder="Describe the image…"
+          aria-label={label}
+          placeholder={placeholder}
           className="min-h-[128px] pb-7 text-[15px] leading-[1.5]"
-          maxLength={MAX + 200}
+          maxLength={max + 200}
         />
         <span
           className={cn(
@@ -37,7 +48,7 @@ export function PromptInput({ value, onChange, disabled }: PromptInputProps) {
             (tooShort || tooLong) && 'text-destructive',
           )}
         >
-          {length} / {MAX}
+          {length} / {max}
         </span>
       </div>
       {tooShort && (

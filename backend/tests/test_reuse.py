@@ -69,11 +69,9 @@ def test_kind_defaults_to_reuse_and_needs_a_based_on_generation(api, provider_ca
 
     defaulted = api.post(f"/brands/{BRAND_ID}/generate", json={**body, "based_on_generation_id": GEN_ID})
     alone = api.post(f"/brands/{BRAND_ID}/generate", json={**body, "kind": "reuse"})
-    edit = api.post(f"/brands/{BRAND_ID}/generate", json={**body, "based_on_generation_id": GEN_ID, "kind": "edit"})
 
     assert defaulted.json()["based_on_kind"] == "reuse"
     assert alone.json()["error"]["code"] == "VALIDATION_ERROR"
-    assert edit.json()["error"]["code"] == "VALIDATION_ERROR"  # Variations and Edits come later
     assert len(provider_calls) == 1
 
 

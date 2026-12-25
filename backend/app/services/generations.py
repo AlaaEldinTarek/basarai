@@ -28,7 +28,7 @@ from app.models.generation import (
     PlatformPresetEnum,
     ProviderEnum,
 )
-from app.services import generation_queue, generation_requests
+from app.services import based_on, generation_queue, generation_requests
 from app.services.brands import get_owned_brand
 from app.services.errors import (
     InternalError,
@@ -281,6 +281,7 @@ def _based_on(row: dict) -> dict:
     return {
         "based_on_generation_id": row.get("based_on_generation_id"),
         "based_on_kind": row.get("based_on_kind"),
+        "variation_and_edit_available": bool(row.get("clean_image_available")),
     }
 
 
@@ -383,7 +384,7 @@ async def generate(
     user_id: str,
     brand_id,
     *,
-    prompt: str,
+    prompt: str | None,
     provider,
     platform_preset,
     logo_mode=LogoModeEnum.none,
@@ -404,6 +405,7 @@ async def generate(
     """
     brand = await asyncio.to_thread(get_owned_brand, user_id, brand_id)
     brand_name = brand["name"]
+    prompt = based_on.instruction(kind, prompt)
     key = (
         generation_requests.validate_key(idempotency_key)
         if idempotency_key is not None
@@ -449,6 +451,8 @@ async def generate(
         raise brand_not_found()
     if reservation.outcome == generation_requests.BASED_ON_NOT_FOUND:
         raise _generation_not_found()
+    if reservation.outcome == generation_requests.SOURCE_IMAGE_UNAVAILABLE:
+        raise based_on.source_image_unavailable()
     generation_requests.raise_if_confirmation_needed(reservation, key)
     if reservation.outcome != generation_requests.RESERVED:
         return await _replay(reservation, brand_id, brand_name)
