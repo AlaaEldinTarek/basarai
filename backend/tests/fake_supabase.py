@@ -625,9 +625,14 @@ class FakeSupabase:
     # --- Charge Confirmation: mirrors supabase/migrations/00027_charge_confirmation.sql
 
     @staticmethod
-    def duplicate_charge_fingerprint(prompt, provider, platform_preset, logo_mode):
+    def duplicate_charge_fingerprint(prompt, provider, platform_preset, logo_mode,
+                                     based_on_kind=None, based_on_generation_id=None):
+        """A Variation's or Edit's also covers the image it sends (00031)."""
         normalized = re.sub(r"\s+", " ", prompt.strip())
-        canonical = json.dumps([normalized, provider, platform_preset, logo_mode], ensure_ascii=False)
+        inputs = [normalized, provider, platform_preset, logo_mode]
+        if based_on_kind in ("variation", "edit"):
+            inputs.append(based_on_generation_id)
+        canonical = json.dumps(inputs, ensure_ascii=False)
         return hashlib.sha256(canonical.encode()).hexdigest()
 
     def record_uncertain_outcome(self, generation, user_id, recorded_at=None):
@@ -639,6 +644,7 @@ class FakeSupabase:
             "fingerprint": self.duplicate_charge_fingerprint(
                 generation["prompt"], generation["provider"],
                 generation["platform_preset"], generation["logo_mode"],
+                generation.get("based_on_kind"), generation.get("based_on_generation_id"),
             ),
             "recorded_at": _iso(recorded_at or _now()),
         })
@@ -712,7 +718,8 @@ class FakeSupabase:
         if source_image_unavailable:
             return stop("SOURCE_IMAGE_UNAVAILABLE", None)
         fingerprint = self.duplicate_charge_fingerprint(
-            p["p_prompt"], p["p_provider"], p["p_platform_preset"], p["p_logo_mode"]
+            p["p_prompt"], p["p_provider"], p["p_platform_preset"], p["p_logo_mode"],
+            p.get("p_based_on_kind"), p.get("p_based_on_generation_id"),
         )
         cutoff = _now() - timedelta(days=30)
         if based_on and based_on["status"] == "failed" and based_on.get("error_code") == "PROVIDER_OUTCOME_UNKNOWN":

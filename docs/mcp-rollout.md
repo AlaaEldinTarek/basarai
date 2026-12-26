@@ -2,7 +2,7 @@
 
 Run from the release branch, before switching the web application to the new queue. Keep `MCP_ENABLED=false` and `MCP_GENERATION_ENABLED=false` through verification. The web worker uses the new schema even with MCP off.
 
-The release ships one build that needs every migration through 00030. Upgrade in a single cutover: drain and stop the old servers, apply every pending migration in one push, verify, then start the new build. Never start the new build against a database stopped short of 00030. Its failures need 00026's `fail_generation`, its reservations 00028's `reserve_generation_request` and its completions 00029's `complete_generation`. Against an older schema it would fail Generations after the provider was called. The sections from 00026 on describe what each migration changes and what to check.
+The release ships one build that needs every migration through 00031. Upgrade in a single cutover: drain and stop the old servers, apply every pending migration in one push, verify, then start the new build. Never start the new build against a database stopped short of 00031. Its failures need 00026's `fail_generation`, its reservations 00028's `reserve_generation_request` and its completions 00029's `complete_generation`. Against an older schema it would fail Generations after the provider was called. The sections from 00026 on describe what each migration changes and what to check.
 
 ## Before merging
 
@@ -18,7 +18,7 @@ select count(*) as public_originals from storage.objects
 where bucket_id = 'brand-assets' and name like 'brands/%/generations/%';
 ```
 
-3. From the repository root with Supabase CLI 3.6, replace the placeholder with the intended project reference. Check the target banner and the pending files. A project at 00015 needs 00016 through 00030. A project already at 00025 needs 00026 through 00030, one at 00026 needs 00027 through 00030, one at 00027 needs 00028 through 00030, one at 00028 needs 00029 and 00030, and one at 00029 needs 00030. Stop if the history differs or includes a previously tested version of the queue migrations. Never mark migrations applied just to bypass a mismatch.
+3. From the repository root with Supabase CLI 3.6, replace the placeholder with the intended project reference. Check the target banner and the pending files. A project at 00015 needs 00016 through 00031. A project already at 00025 needs 00026 through 00031, and one at a later version needs every migration after it through 00031. Stop if the history differs or includes a previously tested version of the queue migrations. Never mark migrations applied just to bypass a mismatch.
 
 ```powershell
 $projectRef = 'YOUR_PROJECT_REF'
@@ -26,7 +26,7 @@ supabase db push --remote=$projectRef --dry-run
 supabase db push --remote=$projectRef
 ```
 
-4. Verify the push. Expect history through 00030, a public logo bucket, a private Generation bucket, a non-null four-argument dispatch function and non-null results for the other queries. Then run the checks in the sections from 00026 on.
+4. Verify the push. Expect history through 00031, a public logo bucket, a private Generation bucket, a non-null four-argument dispatch function and non-null results for the other queries. Then run the checks in the sections from 00026 on.
 
 ```sql
 select max(version) from supabase_migrations.schema_migrations;
@@ -35,6 +35,7 @@ select to_regprocedure('public.mark_generation_dispatched(uuid,uuid,uuid,uuid)')
 select to_regprocedure('public.reserve_generation_request(uuid,text,text,uuid,text,text,text,text,int,int,text,text,text,text,uuid,int,int,int,uuid,text,text)');
 select to_regprocedure('public.recorded_charge_confirmation_outcome(uuid,text,text,uuid)');
 select to_regprocedure('public.complete_generation(uuid,uuid,text,text,text,text,boolean)');
+select to_regprocedure('public.duplicate_charge_fingerprint(text,text,text,text,text,uuid)');
 ```
 
 5. If both original counts are zero, skip the image script. Otherwise verify that every public original has a matching Generation, and investigate any discrepancy. From `backend/` with the release dependencies and the same project's environment, run `python -m app.scripts.migrate_generations_to_private --copy-only`. Use `STORAGE_BUCKET=brand-assets` and `GENERATIONS_BUCKET=brand-generations`. Require zero missing and failed files.
@@ -109,5 +110,11 @@ If an old worker completes against the migrated database anyway, it omits the ne
 
 The web app shows Variation and Edit only where the API returns `variation_and_edit_available: true`.
 
-Without 00030, the new backend still refuses an ineligible source before Dispatch. The worker cancels the job and refunds the Agent Allowance, but a request is recorded first. That is one more reason to start the new build only once history reaches 00030.
+Without 00030, the new backend still refuses an ineligible source before Dispatch. The worker cancels the job and refunds the Agent Allowance, but a request is recorded first. That is one more reason to start the new build only once history reaches 00031.
+
+## Image-based duplicate-charge fingerprints (00031)
+
+00031 adds a six-argument `duplicate_charge_fingerprint` that also covers the Based-On Generation for a `variation` or `edit`, because they send its image. Every other fingerprint is unchanged, a Reuse's included. It switches the Uncertain Outcome trigger, the backfill function and `reserve_generation_request` (same 21 arguments and grants) to it, and recomputes the recorded fingerprints of Variations and Edits. One whose Based-On Generation is already deleted keeps its old fingerprint, which can only ask for confirmation more often. Step 4's `duplicate_charge_fingerprint` query checks it.
+
+Without 00031, one Uncertain Outcome on a Variation without a note asks to confirm every Variation with the same provider, Platform Preset and Logo Mode for 30 days, whatever image it varies.
 
