@@ -163,18 +163,67 @@ def test_an_edit_replays_and_conflicts_like_any_generation(api, db, sources, edi
     assert len(edits.calls) == 1 and len(db.tables["generation_requests"]) == 1
 
 
-def test_an_edit_repeating_an_uncertain_outcome_needs_confirmation(api, db, sources, edits):
-    db.record_uncertain_outcome(
-        {"id": UNCERTAIN_ID, "brand_id": BRAND_ID, "prompt": INSTRUCTION, "provider": "openai",
-         "platform_preset": "instagram_post", "logo_mode": "none"},
-        OWNER,
+OTHER_SOURCE_ID = "40000000-0000-0000-0000-000000000005"
+
+
+def _uncertain(fake, brand_id, user, *, kind="edit", of=SOURCE_ID, prompt=INSTRUCTION,
+               platform_preset="instagram_post"):
+    """An Uncertain Outcome with these inputs; a Variation or Edit of `of`, or text-only for kind None."""
+    fake.record_uncertain_outcome(
+        {"id": UNCERTAIN_ID, "brand_id": brand_id, "prompt": prompt, "provider": "openai",
+         "platform_preset": platform_preset, "logo_mode": "none",
+         "based_on_generation_id": of if kind else None, "based_on_kind": kind},
+        user,
     )
+
+
+def test_an_edit_repeating_an_uncertain_outcome_needs_confirmation(api, db, sources, edits):
+    _uncertain(db, BRAND_ID, OWNER)
 
     resp = _send(api, "repeat", "edit", prompt=INSTRUCTION)
 
     assert resp.status_code == 409, resp.text
     assert resp.json()["error"]["code"] == "CONFIRMATION_REQUIRED"
     assert not db.tables.get("generation_requests") and edits.calls == []
+
+
+@pytest.mark.parametrize("kind", ["variation", "edit"])
+def test_the_same_instruction_on_another_image_needs_no_confirmation(api, db, sources, edits, kind):
+    _source(db, BRAND_ID, OTHER_SOURCE_ID)
+    prompt = VARIATION_INSTRUCTION if kind == "variation" else INSTRUCTION
+    _uncertain(db, BRAND_ID, OWNER, kind=kind, prompt=prompt)
+
+    resp = _send(api, "other-image", kind, based_on=OTHER_SOURCE_ID,
+                 **({"prompt": INSTRUCTION} if kind == "edit" else {}))
+
+    assert resp.status_code == 200, resp.text
+    assert len(edits.calls) == 1
+
+
+def test_an_edit_does_not_match_a_text_only_outcome_with_its_instruction(api, db, sources, edits):
+    _uncertain(db, BRAND_ID, OWNER, kind=None)
+
+    resp = _send(api, "edit", "edit", prompt=INSTRUCTION)
+
+    assert resp.status_code == 200, resp.text
+
+
+def test_a_variation_and_an_edit_sending_the_same_image_and_instruction_match(api, db, sources, edits):
+    _uncertain(db, BRAND_ID, OWNER, kind="variation", prompt=VARIATION_INSTRUCTION)
+
+    resp = _send(api, "same-request", "edit", prompt=VARIATION_INSTRUCTION)
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["error"]["code"] == "CONFIRMATION_REQUIRED"
+
+
+def test_a_reuse_still_matches_a_text_only_outcome(api, db, sources, provider_calls):
+    _uncertain(db, BRAND_ID, OWNER, kind=None, prompt="A sunrise")
+
+    resp = _send(api, "reuse", "reuse", prompt="A sunrise")
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["error"]["code"] == "CONFIRMATION_REQUIRED"
 
 
 # --- MCP --------------------------------------------------------------------
@@ -337,13 +386,20 @@ def test_mcp_a_variation_note_is_trimmed_and_may_use_the_whole_limit(agent, edit
 
 def test_mcp_an_edit_repeating_an_uncertain_outcome_needs_confirmation(agent, edits):
     client, fake = agent
-    fake.record_uncertain_outcome(
-        {"id": UNCERTAIN_ID, "brand_id": B, "prompt": INSTRUCTION, "provider": "openai",
-         "platform_preset": "facebook_post", "logo_mode": "none"},  # the inputs the Edit copies
-        "mine",
-    )
+    _uncertain(fake, B, "mine", platform_preset="facebook_post")  # the inputs the Edit copies
 
     error = _agent(client, "repeat", kind="edit", prompt=INSTRUCTION)
 
     assert error["code"] == "CONFIRMATION_REQUIRED" and error["confirmation_url"]
     assert not fake.tables.get("generation_requests") and edits.calls == []
+
+
+def test_mcp_a_variation_of_another_image_needs_no_confirmation(agent, edits):
+    client, fake = agent
+    _uncertain(fake, B, "mine", kind="variation", of=OTHER_SOURCE_ID, prompt=VARIATION_INSTRUCTION,
+               platform_preset="facebook_post")
+
+    result = _agent(client, "variation", kind="variation")
+
+    assert result["status"] == "succeeded", result
+    assert len(edits.calls) == 1
