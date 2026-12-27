@@ -114,7 +114,7 @@ Without 00030, the new backend still refuses an ineligible source before Dispatc
 
 ## Image-based duplicate-charge fingerprints (00031)
 
-00031 adds a six-argument `duplicate_charge_fingerprint` that also covers the Based-On Generation for a `variation` or `edit`, because they send its image. Every other fingerprint is unchanged, a Reuse's included. It switches the Uncertain Outcome trigger, the backfill function and `reserve_generation_request` (same 21 arguments and grants) to it, and recomputes the recorded fingerprints of Variations and Edits. One whose Based-On Generation is already deleted keeps its old fingerprint, which can only ask for confirmation more often. Step 4's `duplicate_charge_fingerprint` query checks it.
+00031 adds a six-argument `duplicate_charge_fingerprint` that also covers the Based-On Generation for a `variation` or `edit`, because they send its image. Every other fingerprint is unchanged, a Reuse's included. It switches the Uncertain Outcome trigger, the backfill function and `reserve_generation_request` (same 21 arguments and grants) to it, and recomputes the recorded fingerprints of Variations and Edits. A Variation or Edit whose Based-On Generation is deleted, before the migration or while it runs, keeps the fingerprint without it, which can only ask for confirmation more often. Step 4's `duplicate_charge_fingerprint` query checks it.
 
 Without 00031, one Uncertain Outcome on a Variation without a note asks to confirm every Variation with the same provider, Platform Preset and Logo Mode for 30 days, whatever image it varies.
 

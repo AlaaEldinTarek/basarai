@@ -622,7 +622,7 @@ class FakeSupabase:
         requests[:] = keep
         return purged
 
-    # --- Charge Confirmation: mirrors supabase/migrations/00027_charge_confirmation.sql
+    # --- Charge Confirmation: mirrors supabase/migrations/00027_charge_confirmation.sql and 00031
 
     @staticmethod
     def duplicate_charge_fingerprint(prompt, provider, platform_preset, logo_mode,
@@ -630,7 +630,7 @@ class FakeSupabase:
         """A Variation's or Edit's also covers the image it sends (00031)."""
         normalized = re.sub(r"\s+", " ", prompt.strip())
         inputs = [normalized, provider, platform_preset, logo_mode]
-        if based_on_kind in ("variation", "edit"):
+        if based_on_kind in ("variation", "edit") and based_on_generation_id is not None:
             inputs.append(based_on_generation_id)
         canonical = json.dumps(inputs, ensure_ascii=False)
         return hashlib.sha256(canonical.encode()).hexdigest()

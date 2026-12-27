@@ -6,8 +6,15 @@ from uuid import uuid4
 import pytest
 from psycopg.types.json import Jsonb
 
+from tests.db.conftest import MIGRATIONS
 from tests.db.test_based_on_db import fingerprint, finished, reserve
-from tests.db.test_charge_confirmation_db import account, count, decide, make_uncertain  # noqa: F401
+from tests.db.test_charge_confirmation_db import (  # noqa: F401
+    account,
+    count,
+    decide,
+    make_account,
+    make_uncertain,
+)
 
 KINDS = ["variation", "edit"]
 
@@ -227,3 +234,45 @@ def test_a_reuse_fingerprint_is_unchanged(db, account):
     assert recorded == db.execute(
         "select duplicate_charge_fingerprint('A sunrise','openai','instagram_post','none')"
     ).fetchone()[0]
+
+
+def _recorded_fingerprint(db, generation_id):
+    return db.execute(
+        "select fingerprint from duplicate_charge_fingerprints where generation_id=%s", (generation_id,)
+    ).fetchone()[0]
+
+
+def _fingerprint_without_image(db, prompt):
+    return db.execute(
+        "select duplicate_charge_fingerprint(%s,'openai','instagram_post','none')", (prompt,)
+    ).fetchone()[0]
+
+
+def test_an_edit_whose_source_was_deleted_records_the_fingerprint_without_it(db, account):
+    source = eligible(db, account)
+    edit = reserve(db, account, "edit", based_on=source, kind="edit", prompt="Make it autumn")["generation_id"]
+    db.execute("delete from generations where id=%s", (source,))
+
+    make_uncertain(db, edit)
+
+    assert _recorded_fingerprint(db, edit) == _fingerprint_without_image(db, "Make it autumn")
+
+
+def test_the_migration_recomputes_recorded_fingerprints_of_variations_and_edits(db_before_image_fingerprints):
+    db = db_before_image_fingerprints
+    account = make_account(db)
+    source, gone = eligible(db, account), eligible(db, account, key="gone")
+    kept = reserve(db, account, "kept", based_on=source, kind="edit", prompt="Make it autumn")["generation_id"]
+    orphan = reserve(db, account, "orphan", based_on=gone, kind="edit", prompt="Make it autumn")["generation_id"]
+    make_uncertain(db, kept)
+    make_uncertain(db, orphan)
+    db.execute("delete from generations where id=%s", (gone,))
+
+    with db.transaction():
+        db.execute((MIGRATIONS / "00031_image_charge_fingerprint.sql").read_text())
+
+    assert _recorded_fingerprint(db, kept) == db.execute(
+        "select duplicate_charge_fingerprint('Make it autumn','openai','instagram_post','none','edit',%s)", (source,)
+    ).fetchone()[0]
+    assert _recorded_fingerprint(db, kept) != _fingerprint_without_image(db, "Make it autumn")
+    assert _recorded_fingerprint(db, orphan) == _fingerprint_without_image(db, "Make it autumn")

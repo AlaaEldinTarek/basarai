@@ -11,14 +11,15 @@
 -- Generation still cannot bypass confirmation. The kind stays out too: a
 -- Variation and an Edit sending the same image and instruction match.
 --
--- Recorded fingerprints of Variations and Edits are recomputed. One whose
--- Based-On Generation is already deleted keeps its old fingerprint, which can
--- only ask for confirmation more often, never less.
+-- Recorded fingerprints of Variations and Edits are recomputed. A Variation or
+-- Edit whose Based-On Generation is deleted, before this migration or while it
+-- runs, keeps the fingerprint without it, which can only ask for confirmation
+-- more often, never less.
 create function public.duplicate_charge_fingerprint(
   p_prompt text, p_provider text, p_platform_preset text, p_logo_mode text,
   p_based_on_kind text, p_based_on_generation_id uuid
 ) returns text language sql immutable set search_path = '' as $$
-  select case when p_based_on_kind in ('variation', 'edit') then
+  select case when p_based_on_kind in ('variation', 'edit') and p_based_on_generation_id is not null then
     encode(sha256(convert_to(jsonb_build_array(
       regexp_replace(regexp_replace(p_prompt, '^\s+|\s+$', '', 'g'), '\s+', ' ', 'g'),
       p_provider, p_platform_preset, p_logo_mode, p_based_on_generation_id

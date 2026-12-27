@@ -13,6 +13,10 @@ PROMPT = "A latte  on a\twooden table"
 
 @pytest.fixture
 def account(db):
+    return make_account(db)
+
+
+def make_account(db):
     subject = "user_" + uuid4().hex
     user = db.execute(
         "insert into profiles(clerk_user_id) values (%s) returning user_id", (subject,)
