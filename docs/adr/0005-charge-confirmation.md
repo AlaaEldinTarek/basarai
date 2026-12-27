@@ -15,7 +15,8 @@ A request needs confirmation when either of these holds:
 
 The match uses a duplicate-charge fingerprint kept separate from the idempotency fingerprint:
 - It covers the normalized prompt (whitespace collapsed, case kept), provider, Platform Preset and Logo Mode.
-- It leaves out the Based-On Generation and relationship kind, so changing only those cannot bypass confirmation.
+- A Variation's or Edit's also covers its **Based-On Generation**, because it sends that Generation's image. Only a request sending the same image with the same instruction can repeat its charge. Without this, every Variation without a note would match every other one.
+- Otherwise it leaves out the Based-On Generation, and it always leaves out the relationship kind, so changing only those cannot bypass confirmation. A Reuse sends no image, so a Reuse matches a new request with the same inputs.
 - A change to the Brand Kit or logo alone doesn't make a request different.
 - When this ships, Basar backfills fingerprints for existing Uncertain Outcomes from the last 30 days wherever their inputs are still stored.
 - A fingerprint is kept for the 30-day window even if its Generation or Brand is deleted afterwards, so deleting an Uncertain Outcome cannot skip confirmation. Like the idempotency record, it holds no prompt text.
