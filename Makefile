@@ -55,8 +55,9 @@ dev:
 
 # Quality
 lint:
-	cd backend && ruff check .
-	cd frontend && npm run lint
+	sh scripts/ruff.sh check .
+	npm --prefix frontend run lint
+	npm --prefix frontend run typecheck
 
 test:
 	cd backend && pytest
