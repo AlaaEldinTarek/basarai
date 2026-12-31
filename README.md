@@ -126,6 +126,8 @@ npm install
 npm run dev
 ```
 
+`npm install` also sets up a Git hook that runs the static checks (`make lint`) on every commit. It needs the backend virtualenv from the step above.
+
 ## Makefile Commands
 
 | Command | Description |
@@ -141,7 +143,7 @@ npm run dev
 | `make dev` | Show local dev instructions |
 | `make dev-backend` | Run backend locally |
 | `make dev-frontend` | Run frontend locally |
-| `make lint` | Lint backend + frontend |
+| `make lint` | Run all static checks: ruff, ESLint and the frontend type check |
 | `make test` | Run backend tests |
 
 See [docs/docker.md](docs/docker.md) for full Docker/deployment details.

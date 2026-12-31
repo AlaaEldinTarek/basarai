@@ -1,0 +1,13 @@
+# Static checks on every commit, the same ones as `make lint`.
+# No `root` or `glob`: either one would skip a check when no staged file matches.
+assert_lefthook_installed: true
+
+pre-commit:
+  parallel: true
+  jobs:
+    - name: ruff
+      run: sh scripts/ruff.sh check .
+    - name: eslint
+      run: npm --prefix frontend run lint
+    - name: types
+      run: npm --prefix frontend run typecheck
